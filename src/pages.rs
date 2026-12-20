@@ -1,0 +1,204 @@
+//! Halaman internal about: (beranda, pengaturan, markah, riwayat, bantuan).
+
+use crate::config::{self, Config};
+use crate::net::html_escape as e;
+
+const STYLE: &str = "<style>
+body{background:#fbfbf8;color:#1d1d1d}
+h1{color:#234}
+.box{background:#fff4c2;padding:6px}
+.ok{background:#dff3df;padding:6px}
+.kecil{font-size:85%;color:#555}
+th{text-align:left}
+</style>";
+
+pub fn page(path: &str, query: &str, cfg: &Config, msg: Option<&str>) -> String {
+    let body = match path {
+        "start" | "home" => start(cfg),
+        "settings" => settings(cfg, msg),
+        "bookmarks" => bookmarks(query),
+        "history" => history(query),
+        "help" => help(),
+        "blank" => String::new(),
+        _ => format!("<h1>Halaman tidak dikenal</h1><p>about:{}</p>", e(path)),
+    };
+    let title = match path {
+        "start" | "home" => "Beranda",
+        "settings" => "Pengaturan",
+        "bookmarks" => "Markah",
+        "history" => "Riwayat",
+        "help" => "Bantuan",
+        "blank" => "",
+        _ => "about",
+    };
+    format!("<html><head><title>{title}</title>{STYLE}</head><body>{body}</body></html>")
+}
+
+fn mode_box(cfg: &Config) -> String {
+    match cfg.proxy_base() {
+        None => "<div class=box><b>Server proxy: belum diisi (mode langsung).</b><br>
+            rbrowse mengambil halaman sendiri langsung dari internet, memakai CSS dasar, gambar, dan formulir,
+            tetapi <b>tidak menjalankan JavaScript</b>. Situs berita, Wikipedia, forum, dan mesin pencari versi ringan
+            tampil baik. Situs berat yang isinya dibuat JavaScript (aplikasi web, sebagian toko daring, media sosial)
+            mungkin kosong atau berantakan.<br>
+            Untuk situs seperti itu, pasang Cloudflare Worker gratis dari repositori rbrowse lalu isi alamatnya di
+            <a href=\"about:settings\">Pengaturan</a> (Ctrl+,).</div>"
+            .into(),
+        Some(p) => format!(
+            "<div class=ok><b>Server proxy: {}</b> ({}).<br>Halaman diambil dan dirampingkan oleh Worker.
+            Tekan Ctrl+J untuk memuat ulang halaman lewat Browser Rendering (JavaScript dijalankan di Cloudflare,
+            jatah gratis terbatas).</div>",
+            e(&p),
+            if cfg.render { "mode render untuk semua halaman" } else { "mode ringan" }
+        ),
+    }
+}
+
+fn start(cfg: &Config) -> String {
+    let mut s = String::from("<h1>rbrowse</h1><p>Peramban ringan untuk Raspberry Pi 1.</p>");
+    s += &mode_box(cfg);
+    s += "<form action=\"about:search\" method=get><p><input name=q size=40 placeholder=\"Cari di web\"> <input type=submit value=Cari></p></form>";
+    let bm = config::read_list("bookmarks");
+    if !bm.is_empty() {
+        s += "<h3>Markah</h3><ul>";
+        for (u, t) in bm.iter().rev().take(30) {
+            s += &format!("<li><a href=\"{}\">{}</a>", e(u), e(if t.is_empty() { u } else { t }));
+        }
+        s += "</ul>";
+    }
+    s += "<p class=kecil><a href=\"about:settings\">Pengaturan</a> · <a href=\"about:bookmarks\">Markah</a> · \
+          <a href=\"about:history\">Riwayat</a> · <a href=\"about:help\">Bantuan dan pintasan</a></p>";
+    s
+}
+
+fn settings(cfg: &Config, msg: Option<&str>) -> String {
+    let ck = |b: bool| if b { " checked" } else { "" };
+    let mut s = String::from("<h1>Pengaturan</h1>");
+    if let Some(m) = msg {
+        s += &format!("<p class=ok>{}</p>", e(m));
+    }
+    s += &mode_box(cfg);
+    s += &format!(
+        "<form action=\"about:settings\" method=post>
+<h3>Server proxy (Cloudflare Worker)</h3>
+<p>Alamat server<br><input name=proxy size=48 value=\"{}\" placeholder=\"kosong = mode langsung, mis. https://rbrowse.nama.workers.dev\"></p>
+<p>Kunci akses (ACCESS_KEY yang Anda set di Worker)<br><input type=password name=key size=48 value=\"{}\"></p>
+<p><input type=checkbox name=render value=1{}> Selalu pakai Browser Rendering (JavaScript dijalankan di Cloudflare; lambat, jatah gratis 10 menit per hari)</p>
+<p class=kecil>Bila alamat server dikosongkan, rbrowse tetap bekerja sebagai peramban langsung tanpa JavaScript.</p>
+<h3>Tampilan</h3>
+<p><input type=checkbox name=images value=1{}> Muat gambar &nbsp; maksimal <input name=max_images size=4 value=\"{}\"> gambar per halaman</p>
+<p><input type=checkbox name=css value=1{}> Pakai CSS situs (warna, sembunyikan menu tersembunyi)</p>
+<p>Ukuran huruf dasar <input name=font_size size=4 value=\"{}\"> px</p>
+<h3>Lainnya</h3>
+<p>Beranda<br><input name=home size=48 value=\"{}\"></p>
+<p>Alamat pencarian (%s = kata kunci)<br><input name=search size=48 value=\"{}\"></p>
+<p>User-Agent<br><input name=user_agent size=48 value=\"{}\"></p>
+<p><input type=submit value=\"Simpan pengaturan\"></p>
+</form>
+<p class=kecil>Disimpan di {}/config</p>",
+        e(&cfg.proxy),
+        e(&cfg.key),
+        ck(cfg.render),
+        ck(cfg.images),
+        cfg.max_images,
+        ck(cfg.css),
+        cfg.font_size,
+        e(&cfg.home),
+        e(&cfg.search),
+        e(&cfg.user_agent),
+        e(&config::dir().display().to_string())
+    );
+    s
+}
+
+/// Terapkan isi formulir pengaturan (application/x-www-form-urlencoded).
+pub fn apply_settings(cfg: &Config, body: &[u8]) -> Config {
+    let mut c = cfg.clone();
+    c.render = false;
+    c.images = false;
+    c.css = false;
+    for (k, v) in url::form_urlencoded::parse(body) {
+        let v = v.trim().to_string();
+        match &*k {
+            "proxy" => c.proxy = v,
+            "key" => c.key = v,
+            "render" => c.render = true,
+            "images" => c.images = true,
+            "css" => c.css = true,
+            "max_images" => c.max_images = v.parse().unwrap_or(40).min(500),
+            "font_size" => c.font_size = v.parse().unwrap_or(14).clamp(9, 32),
+            "home" => c.home = if v.is_empty() { "about:start".into() } else { v },
+            "search" if v.contains("%s") => c.search = v,
+            "user_agent" => c.user_agent = if v.is_empty() { config::DEFAULT_UA.into() } else { v },
+            _ => {}
+        }
+    }
+    c
+}
+
+fn bookmarks(query: &str) -> String {
+    let mut bm = config::read_list("bookmarks");
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        if k == "hapus" {
+            bm.retain(|(u, _)| *u != v);
+            config::write_list("bookmarks", &bm);
+        }
+    }
+    let mut s = String::from("<h1>Markah</h1><p class=kecil>Ctrl+D menandai halaman yang sedang dibuka.</p>");
+    if bm.is_empty() {
+        s += "<p>Belum ada markah.</p>";
+    }
+    s += "<table>";
+    for (u, t) in bm.iter().rev() {
+        let q: String = url::form_urlencoded::Serializer::new(String::new()).append_pair("hapus", u).finish();
+        s += &format!(
+            "<tr><td><a href=\"{}\">{}</a><br><span class=kecil>{}</span></td><td><a href=\"about:bookmarks?{}\">hapus</a></td></tr>",
+            e(u),
+            e(if t.is_empty() { u } else { t }),
+            e(u),
+            e(&q)
+        );
+    }
+    s + "</table>"
+}
+
+fn history(query: &str) -> String {
+    if query == "bersihkan=1" {
+        config::write_list("history", &[]);
+    }
+    let h = config::read_list("history");
+    let mut s = String::from("<h1>Riwayat</h1><p><a href=\"about:history?bersihkan=1\">Bersihkan riwayat</a></p><ul>");
+    for (u, t) in h.iter().rev().take(300) {
+        s += &format!("<li><a href=\"{}\">{}</a> <span class=kecil>{}</span>", e(u), e(if t.is_empty() { u } else { t }), e(u));
+    }
+    s + "</ul>"
+}
+
+fn help() -> String {
+    "<h1>Bantuan</h1>
+<h3>Pintasan keyboard</h3>
+<table border=1>
+<tr><th>Tombol</th><th>Aksi</th></tr>
+<tr><td>Ctrl+L, F6</td><td>Ke bilah alamat (ketik alamat atau kata kunci pencarian)</td></tr>
+<tr><td>Alt+Kiri, Backspace / Alt+Kanan</td><td>Mundur / maju</td></tr>
+<tr><td>F5, Ctrl+R / Esc</td><td>Muat ulang / hentikan</td></tr>
+<tr><td>Ctrl+T / Ctrl+W</td><td>Tab baru / tutup tab</td></tr>
+<tr><td>Ctrl+Tab, Ctrl+PgDn / Ctrl+Shift+Tab, Ctrl+PgUp, Alt+1..9</td><td>Pindah tab</td></tr>
+<tr><td>Klik tengah pada tautan</td><td>Buka di tab baru</td></tr>
+<tr><td>Spasi, PgDn / Shift+Spasi, PgUp, panah, Home, End</td><td>Gulir</td></tr>
+<tr><td>Ctrl+F, F3</td><td>Cari di halaman, cari berikutnya</td></tr>
+<tr><td>Tab / Shift+Tab</td><td>Pindah antar-isian formulir</td></tr>
+<tr><td>Ctrl+D / Ctrl+B / Ctrl+H</td><td>Markahi halaman / daftar markah / riwayat</td></tr>
+<tr><td>Ctrl+J</td><td>Muat ulang lewat Browser Rendering (butuh server proxy)</td></tr>
+<tr><td>Ctrl+= / Ctrl+- / Ctrl+0</td><td>Perbesar / perkecil / ukuran huruf bawaan</td></tr>
+<tr><td>Ctrl+, / F1</td><td>Pengaturan / bantuan ini</td></tr>
+<tr><td>Ctrl+Q</td><td>Keluar</td></tr>
+</table>
+<h3>Mode langsung dan mode proxy</h3>
+<p>Tanpa alamat server proxy, rbrowse mengambil halaman sendiri (HTTPS lewat rustls) dan menampilkannya tanpa
+JavaScript. Dengan alamat server, setiap halaman diambil oleh Cloudflare Worker milik Anda, dibuang skrip dan
+elemen beratnya, gambar diperkecil bila bisa, lalu dikirim ke Pi. Ctrl+J memakai Browser Rendering Cloudflare
+untuk menjalankan JavaScript situs di server.</p>
+<p>Bila server proxy tidak bisa dihubungi, halaman galat menyediakan tautan untuk membuka situs secara langsung.</p>"
+        .into()
+}

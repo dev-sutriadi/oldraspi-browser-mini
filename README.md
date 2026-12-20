@@ -1,0 +1,182 @@
+# rbrowse — peramban ringan untuk Raspberry Pi 1
+
+Peramban web dalam Rust untuk Pi 1 (ARMv6, 256–512 MB RAM, tanpa GPU). X11 murni (x11rb), render CPU,
+font DejaVu dibaca saat jalan (ab_glyph), TLS lewat rustls + ring. Satu biner statis ±2,8 MB, tanpa GTK/Qt.
+Tidak menjalankan JavaScript di Pi; untuk situs berat ada **proxy Cloudflare Worker** opsional yang Anda pasang sendiri
+di akun Cloudflare gratis.
+
+Fitur:
+- HTML5 lengkap lewat html5ever (parser yang sama dengan Servo), isi `<noscript>` ditampilkan
+- CSS dasar dari `<style>`, `<link rel=stylesheet>` (maks. 6 berkas, 800 KB) dan atribut `style`: tag, `.kelas`, `#id`,
+  `[atribut]`, keturunan, anak `>`, `:not()`, `@media` lebar layar; properti `display`, `visibility`, `color`,
+  `background`, `font-*`, `text-align`, `text-decoration`, `white-space`, `list-style`, dan teknik "sembunyi"
+  (`clip`, `opacity:0`, `left:-9999px`) sehingga menu tersembunyi dan teks pembaca layar tidak ikut tampil
+- Tata letak blok/baris, daftar bertingkat, tabel berkolom (tabel sempit/terlalu banyak kolom disusun ke bawah),
+  `<pre>`, kutipan, garis, `<details>` tertutup; float/flex/grid disusun berurutan ke bawah (gaya mode pembaca)
+- Gambar JPEG (didekode langsung pada skala kecil), PNG, GIF (bingkai pertama), WebP; diperkecil ke lebar layar,
+  disimpan RGB565; perbaikan gambar *lazy-load* (`data-src`, `srcset`); batas 14 MB gambar per tab
+- Formulir: teks, sandi, area teks, kotak centang, radio, pilihan (`<select>` dengan daftar gulir), tombol;
+  kirim GET dan POST
+- Tab, bilah alamat (alamat atau kata kunci pencarian), mundur/maju dengan posisi gulir, muat ulang/hentikan,
+  cari di halaman, perbesar/perkecil, markah, riwayat, unduhan berkas ke `~/Unduhan` atau `~/Downloads`
+- Kue (cookie) di memori, salin/tempel alamat lewat papan klip X11
+- Layar 16 bpp (bawaan Pi 1), 24, dan 32 bpp; hanya baris layar yang berubah yang dikirim ke server X
+
+## Mode langsung dan mode proxy
+
+Di **Pengaturan** (menu ≡ atau Ctrl+,) ada isian **Alamat server** dan **Kunci akses**. Bawaannya **kosong**.
+
+| Alamat server | Yang terjadi |
+|---|---|
+| Kosong (bawaan) | **Mode langsung.** rbrowse mengambil halaman sendiri dari internet (HTTPS di Pi), memakai CSS dasar, gambar, dan formulir, tanpa JavaScript. Bilah status menulis `Langsung`. Bila halaman tampak butuh JavaScript (isinya hampir kosong atau ada pesan "enable JavaScript"), muncul bilah kuning yang menjelaskan hal itu dan membuka Pengaturan bila diklik. Beranda `about:start` juga menjelaskan mode ini dan cara mengisi alamat server. Tombol JS (Ctrl+J) membuka Pengaturan. |
+| Diisi | **Mode proxy.** Setiap halaman, CSS, dan gambar diambil oleh Worker Anda: skrip, iframe, SVG, dan elemen berat dibuang, gambar lazy-load diperbaiki, gambar diperkecil bila Cloudflare Images diaktifkan. Bilah status menulis `Proxy`. Ctrl+J atau klik bilah kuning memuat ulang lewat **Browser Run** (JavaScript dijalankan di Cloudflare), status `Proxy+JS`. |
+| Diisi tetapi Worker mati/kunci salah | Halaman galat menjelaskan sebabnya dengan tautan **Buka langsung tanpa proxy** dan **Pengaturan proxy**. Menu ≡ juga punya "Buka langsung tanpa proxy". |
+
+Situs yang cocok di mode langsung: Wikipedia, situs berita, forum, dokumentasi, PyPI, mesin pencari versi ringan
+(bawaan: DuckDuckGo Lite). Situs aplikasi (mis. crates.io, sebagian toko daring dan media sosial) kosong tanpa
+JavaScript; untuk itu pakai mode render lewat Worker.
+
+## Instalasi di Pi (Alpine atau Raspberry Pi OS)
+
+```sh
+# Alpine:          apk add font-dejavu ca-certificates
+# Raspberry Pi OS: sudo apt install fonts-dejavu-core fonts-dejavu-extra
+V=nightly   # atau tag rilis, mis. v0.1.0
+B=https://github.com/dev-sutriadi/oldraspi-browser-mini/releases/download/$V
+curl -LO $B/rbrowse-armv6-musl -O $B/SHA256SUMS -O $B/rbrowse.desktop
+sha256sum -c SHA256SUMS --ignore-missing
+sudo install -m755 rbrowse-armv6-musl /usr/local/bin/rbrowse
+sudo install -m644 rbrowse.desktop /usr/share/applications/rbrowse.desktop
+rbrowse                      # atau: rbrowse id.wikipedia.org
+```
+
+Menu IceWM (`~/.icewm/menu`): `prog "Peramban (rbrowse)" web-browser rbrowse`
+
+Variabel lingkungan: `RBROWSE_GEOMETRY=800x600` (ukuran jendela awal), `RBROWSE_FONT_DIR` (folder font DejaVu),
+`SSL_CERT_FILE` (daftar CA PEM pengganti daftar Mozilla bawaan, mis. untuk proxy kantor), `RBROWSE_TIMING=1`.
+Pengaturan, markah, dan riwayat ada di `~/.config/rbrowse/` (berkas `config` berizin 600 karena memuat kunci akses).
+
+## Memasang proxy di Cloudflare (gratis)
+
+Dikerjakan sekali dari PC (bukan Pi), butuh Node.js 20 atau lebih baru dan akun Cloudflare gratis.
+
+```sh
+# 1. Ambil kode Worker
+git clone https://github.com/dev-sutriadi/oldraspi-browser-mini && cd oldraspi-browser-mini/worker
+#    (atau unduh rbrowse-proxy-worker.tar.gz dari Releases lalu: mkdir worker && tar -xzf rbrowse-proxy-worker.tar.gz -C worker && cd worker)
+npm install
+
+# 2. Masuk ke Cloudflare (membuka peramban di PC). Tanpa peramban: buat API token dengan templat
+#    "Edit Cloudflare Workers" di dash.cloudflare.com -> My Profile -> API Tokens, lalu
+#    export CLOUDFLARE_API_TOKEN=tokennya
+npx wrangler login
+
+# 3. Pasang Worker. Pertama kali, wrangler meminta Anda memilih subdomain workers.dev.
+npx wrangler deploy
+#    Catat alamatnya, mis. https://rbrowse-proxy.namaanda.workers.dev
+
+# 4. Buat kunci akses acak dan simpan sebagai secret (tempel saat diminta)
+openssl rand -hex 24
+npx wrangler secret put ACCESS_KEY
+
+# 5. Uji dari PC (harus keluar HTML, bukan "Kunci akses salah")
+curl -H "X-Key: KUNCI_ANDA" "https://rbrowse-proxy.namaanda.workers.dev/fetch?url=https://example.com/"
+```
+
+Lalu di rbrowse: Ctrl+, → **Alamat server** `https://rbrowse-proxy.namaanda.workers.dev`, **Kunci akses** sama
+dengan `ACCESS_KEY` → **Simpan pengaturan**. Kosongkan alamat server untuk kembali ke mode langsung.
+
+Opsional:
+- **Mode render (Ctrl+J, JavaScript dijalankan di Cloudflare).** Di dasbor Cloudflare buat API token dengan izin
+  akun **Browser Run - Edit**, catat Account ID (di halaman Workers & Pages), lalu
+  `npx wrangler secret put CF_ACCOUNT_ID` dan `npx wrangler secret put CF_API_TOKEN`. Centang "Selalu pakai Browser
+  Rendering" di Pengaturan bila ingin dipakai untuk semua halaman.
+- **Perkecil gambar di server.** Hapus tanda `#` pada blok `[images]` di `wrangler.toml`, lalu `npx wrangler deploy`
+  lagi. Gambar diubah ke JPEG selebar layar Pi (juga AVIF yang tidak bisa didekode rbrowse).
+
+Batas rencana gratis (dicek 20 Desember 2026, bisa berubah):
+[Workers](https://developers.cloudflare.com/workers/platform/limits/) 100.000 permintaan per hari (satu halaman
+= 1 permintaan + 1 per gambar + 1 per CSS), 10 ms CPU per permintaan (halaman di atas 2,5 MB diteruskan tanpa
+dirampingkan agar tidak melewati batas), 50 subpermintaan; [Browser Run](https://developers.cloudflare.com/browser-run/pricing/)
+10 menit browser per hari, 1 permintaan per 10 detik ([batas](https://developers.cloudflare.com/browser-run/limits/));
+[Images](https://developers.cloudflare.com/images/pricing/) 5.000 transformasi unik per bulan.
+
+Keamanan Worker:
+- Tanpa secret `ACCESS_KEY`, Worker menolak semua permintaan (tidak pernah menjadi proxy terbuka). Kunci dibandingkan
+  dengan waktu konstan.
+- Hanya `http`/`https` ke port 80, 443, 8080, 8443. Ditolak: `localhost`, nama tanpa titik, `.local`, `.internal`,
+  `.lan`, `.home.arpa`, IP privat/loopback/link-local/CGNAT/multicast (termasuk bentuk desimal/heksadesimal), IPv6
+  lokal dan IPv4-terpetakan, alamat dengan nama pengguna. Pemeriksaan diulang di setiap pengalihan. Lihat
+  `worker/test/ssrf.test.mjs`.
+- Worker tidak menyimpan apa pun. Kue (cookie) situs disimpan di memori rbrowse dan dikirim ke Worker per permintaan.
+- Ada juga jalur `/view?url=...&key=...` yang menulis ulang tautan agar Worker bisa dipakai dari peramban lain
+  (mis. Dillo/NetSurf). Kunci ikut di alamat, jadi pakai hanya di jaringan sendiri.
+
+## Pintasan
+
+| Tombol | Aksi |
+|---|---|
+| Ctrl+L, F6 | Bilah alamat (Enter: buka; teks tanpa titik atau berspasi = pencarian) |
+| Alt+Kiri, Backspace / Alt+Kanan | Mundur / maju |
+| F5, Ctrl+R / Esc | Muat ulang / hentikan |
+| Ctrl+T / Ctrl+W, klik tengah pada tab | Tab baru / tutup tab |
+| Ctrl+Tab, Ctrl+PgDn / Ctrl+Shift+Tab, Ctrl+PgUp, Alt+1..9 | Pindah tab |
+| Klik tengah pada tautan | Buka di tab baru |
+| Spasi, PgDn / Shift+Spasi, PgUp, panah, Home, End, roda tetikus | Gulir |
+| Tab / Shift+Tab, Enter | Pindah antar-isian formulir, kirim |
+| Ctrl+F, F3 | Cari di halaman |
+| Ctrl+D / Ctrl+B / Ctrl+H | Markahi / markah / riwayat |
+| Ctrl+J | Muat ulang lewat Browser Run (butuh proxy) |
+| Ctrl+= / Ctrl+- / Ctrl+0 | Perbesar / perkecil / normal |
+| Ctrl+, / F1 / F10 | Pengaturan / bantuan / menu |
+| Ctrl+V, klik tengah di isian | Tempel CLIPBOARD / PRIMARY |
+| Ctrl+Q | Keluar |
+
+## Ukuran dan RAM (diukur 20 Desember 2026, BUKAN di Pi asli)
+
+**ARMv6 di `qemu-arm -cpu arm1176`**, Xvfb 800×600 16 bpp, puncak RSS proses QEMU. Lantai QEMU (program yang
+langsung keluar) 8,8 MB. RSS QEMU memuat cache terjemahan TCG, jadi angka ini batas atas.
+
+| | rbrowse 0.1 |
+|---|---|
+| Biner | 2,8 MB (statis, musl, ARMv6) |
+| Beranda `about:start` | 21,2 MB |
+| Halaman uji lokal (CSS, tabel, formulir, gambar) | 21,9 MB |
+| pypi.org/project/requests (±330 KB HTML + CSS), langsung dengan TLS di Pi | 40,8 MB |
+| Halaman yang sama lewat Worker (diuji dengan `wrangler dev` lokal) | 37,2 MB |
+
+TLS rustls + ring berjalan di emulator ARM1176 (jabat tangan dan unduhan HTTPS ke GitHub dan PyPI). Biner memang
+berisi instruksi NEON/ARMv7 milik ring (SHA, AES) dan musl (`dmb`), tetapi keduanya hanya dipanggil setelah
+pemeriksaan kemampuan CPU saat jalan, jadi tidak tersentuh di ARMv6.
+
+**Perbandingan native x86_64**, Xvfb 16 bpp, halaman pypi.org yang sama: rbrowse 21,6 MB, Dillo 3.0.5 17,9 MB.
+Dillo sedikit lebih kecil; rbrowse menampilkan CSS situs (warna, menu tersembunyi) yang diabaikan Dillo 3.0.5.
+Kecepatan di emulator tidak mewakili Pi asli; pengukuran di Pi asli belum dilakukan.
+
+## Keterbatasan
+
+- Tanpa JavaScript di Pi (pakai mode render lewat Worker untuk situs yang membutuhkannya)
+- Tanpa float, flex, grid, posisi absolut, lebar/tinggi CSS, margin/padding CSS (memakai jarak bawaan),
+  font web, SVG, AVIF, video/audio (tampil sebagai tautan), animasi GIF (bingkai pertama saja)
+- Satu keluarga font (DejaVu Sans/Mono); karakter yang tidak ada (mis. CJK, emoji) tampil sebagai kotak
+- Belum ada metode input (XIM/IBus) dan kunci mati (dead keys); pilih/salin teks halaman belum ada
+  (alamat bisa disalin dengan Ctrl+C di bilah alamat)
+- Kue (cookie) hanya di memori: hilang saat rbrowse ditutup
+- Teks selain UTF-8, ISO-8859-1, dan windows-1252 tampil rusak
+- Unggah berkas pada formulir belum didukung
+
+## Build dari sumber
+
+```sh
+rustup target add arm-unknown-linux-musleabihf
+sudo apt install gcc-arm-linux-gnueabihf     # Debian/Ubuntu x86_64
+sh armv6/build-armv6-musl.sh                 # hasil: target/arm-unknown-linux-musleabihf/release/rbrowse
+cargo test                                   # uji unit: CSS, parser, kue, teks
+cd worker && npm test                        # uji anti-SSRF Worker
+cd worker && npx wrangler dev --var ACCESS_KEY:coba   # Worker lokal di http://localhost:8787
+```
+
+Rilis dibuat oleh GitHub Actions: setiap push ke `main` memperbarui rilis `nightly`; push tag `v*`
+(mis. `git tag v0.1.0 && git push origin v0.1.0`) membuat rilis bernomor. Actions tidak menyimpan artefak.
+
+Lisensi MIT.

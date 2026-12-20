@@ -1,0 +1,15 @@
+# Cloudflare Worker proxy untuk rbrowse.
+# Pasang: npx wrangler login ; npx wrangler secret put ACCESS_KEY ; npx wrangler deploy
+name = "rbrowse-proxy"
+main = "src/index.js"
+compatibility_date = "2025-12-01"
+workers_dev = true
+
+# Opsional: perkecil gambar lewat Cloudflare Images (jatah gratis 5.000 transformasi unik per bulan).
+# Hapus tanda # pada dua baris di bawah bila ingin memakainya.
+# [images]
+# binding = "IMAGES"
+
+# Opsional untuk mode render (Ctrl+J), diisi sebagai secret, BUKAN di berkas ini:
+#   npx wrangler secret put CF_ACCOUNT_ID
+#   npx wrangler secret put CF_API_TOKEN     (token dengan izin "Browser Run - Edit")
