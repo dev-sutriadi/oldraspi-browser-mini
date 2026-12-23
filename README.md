@@ -180,3 +180,7 @@ Rilis dibuat oleh GitHub Actions: setiap push ke `main` memperbarui rilis `night
 (mis. `git tag v0.1.0 && git push origin v0.1.0`) membuat rilis bernomor. Actions tidak menyimpan artefak.
 
 Lisensi MIT.
+
+## Project responsibilities
+
+See [PROJECT-RESPONSIBILITIES.md](PROJECT-RESPONSIBILITIES.md) for this repository's ownership, work boundaries, release requirements, and hand-off rules within the Raspi + Alpine + Rust App ecosystem.
