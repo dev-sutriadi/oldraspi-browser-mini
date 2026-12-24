@@ -9,6 +9,7 @@ mod gfx;
 mod layout;
 mod net;
 mod pages;
+mod ruztpi;
 
 use config::Config;
 use dom::{Control, CtrlKind, Doc, NONE};
@@ -35,12 +36,12 @@ const SCROLL_W: i32 = 10;
 const UI_SIZE: u16 = 13;
 const IMG_BUDGET: usize = 14 << 20;
 
-const C_BAR: u32 = 0xe4e4e0;
-const C_TAB: u32 = 0xd0d0cc;
-const C_TAB_ACT: u32 = 0xfafaf8;
+const C_BAR: u32 = 0xced7c5;
+const C_TAB: u32 = 0xbfcab6;
+const C_TAB_ACT: u32 = 0xeef2ea;
 const C_FG: u32 = 0x202020;
 const C_DIM: u32 = 0x707070;
-const C_FOCUS: u32 = 0x3a78c8;
+const C_FOCUS: u32 = 0x296931;
 
 struct HistEntry {
     url: String,
@@ -984,7 +985,7 @@ impl App {
                 break;
             }
             let act = i == self.cur;
-            fb.rect(x + 1, 2, tw - 2, TABS_H - 2, if act { C_TAB_ACT } else { 0xe0e0dc });
+            fb.rect(x + 1, 2, tw - 2, TABS_H - 2, if act { C_TAB_ACT } else { 0xbfcab6 });
             let label = if t.loading.is_some() { format!("⏳ {}", t.title) } else { t.title.clone() };
             f.draw(fb, x + 6, 16, &label, UI_SIZE, Face::Regular, if act { C_FG } else { 0x404040 }, tw - 26);
             f.draw(fb, x + tw - 16, 16, "×", UI_SIZE, Face::Regular, C_DIM, 12);
@@ -1022,7 +1023,7 @@ impl App {
             fb.set_clip(ax + 2, ty + 5, aw - 4, 20);
             if e.all && self.focus == Focus::Addr {
                 let tw = f.width(&e.text, UI_SIZE, Face::Regular);
-                fb.rect(ax + 5 - off, ty + 7, tw + 2, 16, 0xb8d0f0);
+                fb.rect(ax + 5 - off, ty + 7, tw + 2, 16, 0xc6e0bd);
             }
             f.draw(fb, ax + 6 - off, ty + 20, shown, UI_SIZE, Face::Regular, color, i32::MAX / 2);
             if self.focus == Focus::Addr {
@@ -1178,7 +1179,7 @@ impl App {
                     let Some(o) = opts.get(i) else { break };
                     let yy = py + 1 + r * rh;
                     if i == sel {
-                        fb.rect(px2 + 1, yy, pw2 - 2, rh, 0xc8dcf4);
+                        fb.rect(px2 + 1, yy, pw2 - 2, rh, 0xc6e0bd);
                     }
                     f.draw(fb, px2 + 8, yy + 15, &o.1, UI_SIZE, Face::Regular, C_FG, pw2 - 12);
                 }
@@ -1454,7 +1455,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sel_prop = atom(b"RBROWSE_SEL")?;
     conn.change_property32(PropMode::REPLACE, win, wm_protocols, AtomEnum::ATOM, &[wm_delete])?;
     conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"rbrowse\0Rbrowse\0")?;
-    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, b"rbrowse")?;
+    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, b"Ruztpi Browser")?;
+    let net_wm_icon = conn.intern_atom(false, b"_NET_WM_ICON")?.reply()?.atom;
+    conn.change_property32(PropMode::REPLACE, win, net_wm_icon, AtomEnum::CARDINAL, &ruztpi::net_wm_icon())?;
     // Kursor tangan untuk tautan.
     let cfont = conn.generate_id()?;
     conn.open_font(cfont, b"cursor")?;
@@ -2063,7 +2066,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     last_layout = Instant::now();
                 }
             }
-            let title = format!("{} — rbrowse", app.tabs[app.cur].title);
+            let title = format!("{} — Ruztpi Browser", app.tabs[app.cur].title);
             if title != app.title_set {
                 conn.change_property8(PropMode::REPLACE, win, net_wm_name, utf8, title.as_bytes())?;
                 conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, title.as_bytes())?;
