@@ -1,6 +1,7 @@
 //! rbrowse: peramban ringan untuk Raspberry Pi 1. X11 murni (x11rb), render CPU, tanpa JavaScript.
 //! Bisa memakai Cloudflare Worker sebagai proxy perampingan (alamat diisi di Pengaturan; kosong = mode langsung).
 
+mod chrome;
 mod config;
 mod css;
 mod dom;
@@ -23,22 +24,21 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
+use chrome::{Button, Cmd, Entry, Menu, Panel, PanelKind, icons};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
 use x11rb::wrapper::ConnectionExt as _;
 
-const TABS_H: i32 = 22;
-const TOOL_H: i32 = 30;
 const INFO_H: i32 = 22;
-const STATUS_H: i32 = 20;
-const SCROLL_W: i32 = 10;
+const SCROLL_W: i32 = 12;
 const UI_SIZE: u16 = 13;
 const IMG_BUDGET: usize = 14 << 20;
+const STATUS_H: i32 = chrome::STATUS_H;
+/// Tepi kiri dan lebar tombol "Buka" di kanan bilah alamat.
+const ADDR_X: i32 = 54;
+const GO_W: i32 = 56;
 
-const C_BAR: u32 = 0xced7c5;
-const C_TAB: u32 = 0xbfcab6;
-const C_TAB_ACT: u32 = 0xeef2ea;
 const C_FG: u32 = 0x202020;
 const C_DIM: u32 = 0x707070;
 const C_FOCUS: u32 = 0x296931;
@@ -64,6 +64,7 @@ struct Page {
     lay: Layout,
     lay_w: i32,
     lay_zoom: f32,
+    lay_reading: bool,
     need_layout: bool,
     scroll: i32,
     focus: Option<u32>,
@@ -92,6 +93,7 @@ struct Tab {
     title: String,
     push_on_load: bool,
     restore_scroll: Option<i32>,
+    reading: bool,
 }
 
 #[derive(Default)]
@@ -181,7 +183,12 @@ struct App {
     addr: Edit,
     find: Edit,
     focus: Focus,
-    menu: bool,
+    menu: Option<Menu>,
+    panel: Option<Panel>,
+    panel_hover: Option<usize>,
+    /// Pesan sementara di bilah status.
+    notice: Option<String>,
+    clip_req: Option<ClipReq>,
     popup: Option<Popup>,
     hover: Option<String>,
     zoom: f32,
@@ -192,32 +199,43 @@ struct App {
     title_set: String,
 }
 
-const MENU: &[(&str, &str)] = &[
-    ("Tab baru", "Ctrl+T"),
-    ("Markahi halaman ini", "Ctrl+D"),
-    ("Markah", "Ctrl+B"),
-    ("Riwayat", "Ctrl+H"),
-    ("Muat ulang dengan JavaScript", "Ctrl+J"),
-    ("Buka langsung tanpa proxy", ""),
-    ("Pengaturan", "Ctrl+,"),
-    ("Bantuan", "F1"),
-    ("Keluar", "Ctrl+Q"),
-];
+enum ClipReq {
+    Copy(String),
+    PasteAddress,
+}
 
 impl App {
     fn tab(&mut self) -> &mut Tab {
         &mut self.tabs[self.cur]
     }
 
+    fn tabs_h(&self) -> i32 {
+        if self.tabs.len() > 1 { chrome::TAB_H } else { 0 }
+    }
+    fn tool_top(&self) -> i32 {
+        chrome::MENU_H
+    }
+    fn addr_top(&self) -> i32 {
+        chrome::MENU_H + chrome::TOOL_H
+    }
+    fn tabs_top(&self) -> i32 {
+        self.addr_top() + chrome::ADDR_H
+    }
+    fn chrome_h(&self) -> i32 {
+        self.tabs_top() + self.tabs_h()
+    }
     fn content_top(&self) -> i32 {
         let info = self.tabs[self.cur].page.as_ref().is_some_and(|p| p.info.is_some());
-        TABS_H + TOOL_H + if info { INFO_H } else { 0 }
+        self.chrome_h() + if info { INFO_H } else { 0 }
     }
     fn content_h(&self) -> i32 {
         (self.h - self.content_top() - STATUS_H).max(10)
     }
+    fn content_x(&self) -> i32 {
+        if self.panel.is_some() { chrome::PANEL_W } else { 0 }
+    }
     fn page_w(&self) -> i32 {
-        (self.w - SCROLL_W).max(100)
+        (self.w - SCROLL_W - self.content_x()).max(100)
     }
 
     fn new_tab(&mut self, url: Option<String>, focus: bool) {
@@ -235,6 +253,7 @@ impl App {
             title: "Tab baru".into(),
             push_on_load: true,
             restore_scroll: None,
+            reading: false,
         };
         self.tabs.insert(self.cur + 1.min(self.tabs.len()), t);
         let idx = if self.tabs.len() == 1 { 0 } else { self.cur + 1 };
@@ -293,6 +312,8 @@ impl App {
 
     fn navigate_ex(&mut self, target: &str, post: Option<(Vec<u8>, String)>, push: bool, render: bool, direct: bool) {
         self.popup = None;
+        self.menu = None;
+        self.notice = None;
         let width = self.page_w();
         let cfg = self.cfg.clone();
         let cur = self.cur;
@@ -487,6 +508,7 @@ impl App {
             }
         }
         t.push_on_load = true;
+        t.reading = false;
         let scroll = t.restore_scroll.take().unwrap_or(0);
         t.page = Some(Page {
             doc,
@@ -498,6 +520,7 @@ impl App {
             lay: Layout::default(),
             lay_w: 0,
             lay_zoom: 0.0,
+            lay_reading: false,
             need_layout: true,
             scroll,
             focus: None,
@@ -534,12 +557,28 @@ impl App {
         }
     }
 
+    fn on_saved(&mut self, res: Result<String, String>, view: bool) {
+        self.notice = Some(match res {
+            Ok(path) if view => match open_viewer(&path) {
+                Ok(()) => "Gambar dibuka di Ruztpi Picture Viewer".into(),
+                Err(e) => format!("{e} Berkas ada di {path}"),
+            },
+            Ok(path) => format!("Disimpan ke {path}"),
+            Err(e) => format!("Gagal menyimpan: {e}"),
+        });
+    }
+
     fn on_resp(&mut self, r: Resp) {
+        let r = match r.payload {
+            Payload::Saved(res, view) => return self.on_saved(res, view),
+            payload => Resp { payload, ..r },
+        };
         let Some(ti) = self.tabs.iter().position(|t| t.id == r.tab) else { return };
         if self.tabs[ti].gen.load(Ordering::Relaxed) != r.gen {
             return;
         }
         match r.payload {
+            Payload::Saved(..) => {}
             Payload::Page(p) => {
                 let saved = self.cur;
                 self.cur = ti;
@@ -621,15 +660,21 @@ impl App {
         let ch = self.content_h();
         let t = &mut self.tabs[self.cur];
         let Some(p) = t.page.as_mut() else { return };
-        if p.lay_w == w && p.lay_zoom == zoom && !p.need_layout && !force {
+        let reading = t.reading;
+        if p.lay_w == w && p.lay_zoom == zoom && p.lay_reading == reading && !p.need_layout && !force {
             return;
         }
         let infos: Vec<ImgInfo> = p.imgs.iter().map(|s| ImgInfo { size: s.info.size, show: s.info.show }).collect();
         // Pertahankan posisi baca relatif saat lebar berubah.
         let frac = if p.lay.height > 0 { p.scroll as f64 / p.lay.height as f64 } else { 0.0 };
         let width_changed = p.lay_w != w || p.lay_zoom != zoom;
-        p.lay = layout::layout(&p.doc, &p.ctrls, &infos, fonts, w, zoom);
-        if width_changed && p.lay_w != 0 {
+        let mode_changed = p.lay_reading != reading;
+        p.lay = layout::layout(&p.doc, &p.ctrls, &infos, fonts, w, zoom, reading);
+        p.lay_reading = reading;
+        if mode_changed {
+            p.scroll = 0;
+            p.find_hit = None;
+        } else if width_changed && p.lay_w != 0 {
             p.scroll = (frac * p.lay.height as f64) as i32;
         }
         let first = p.lay_w == 0;
@@ -704,8 +749,11 @@ impl App {
             bm.push((u, t));
             config::write_list("bookmarks", &bm);
         }
+        if self.panel.as_ref().is_some_and(|p| p.kind == PanelKind::Favorites) {
+            self.open_panel(PanelKind::Favorites);
+        }
         if let Some(p) = self.tab().page.as_mut() {
-            p.info = Some(("Halaman ditambahkan ke markah (Ctrl+B untuk melihat).".into(), InfoAction::None));
+            p.info = Some(("Halaman ditambahkan ke Favorit (Ctrl+I untuk melihat).".into(), InfoAction::None));
         }
     }
 
@@ -787,8 +835,6 @@ impl App {
             CtrlKind::Select(opts) => {
                 p.focus = Some(c);
                 let sel = ctrl.sel;
-                let w = 160.max(sx.min(self.w - 40)).min(self.w);
-                let _ = w;
                 self.popup = Some(Popup { ctrl: c, x: sx, y: sy, w: 0, scroll: sel.saturating_sub(3).min(opts.len().saturating_sub(1)) });
             }
             CtrlKind::Button | CtrlKind::Hidden | CtrlKind::File => {}
@@ -906,7 +952,8 @@ impl App {
                     0x20 | 0xff0d => {
                         let (x, y) = p.lay.boxes.iter().find(|b| b.ctrl == fc).map(|b| (b.x, b.y + b.h - p.scroll)).unwrap_or((0, 0));
                         let top = self.content_top();
-                        self.activate_ctrl(fc, x, y + top);
+                        let ox = self.content_x();
+                        self.activate_ctrl(fc, x + ox, y + top);
                     }
                     0xff1b => p.focus = None,
                     _ => return false,
@@ -972,76 +1019,91 @@ impl App {
 
     // ---------- Gambar antarmuka ----------
 
+    fn buttons(&self) -> Vec<Button> {
+        let t = &self.tabs[self.cur];
+        let loading = t.loading.is_some() || t.pending > 0;
+        let panel = self.panel.as_ref().map(|p| p.kind);
+        let via_js = t.page.as_ref().is_some_and(|p| p.via == Via::ProxyRender);
+        let b = |cmd, label, icon, enabled, pressed, gap| Button { cmd, label, icon, enabled, pressed, gap };
+        vec![
+            b(Cmd::Back, "Kembali", &icons::BACK, t.hpos > 0, false, false),
+            b(Cmd::Forward, "Maju", &icons::FORWARD, t.hpos + 1 < t.hist.len(), false, false),
+            b(Cmd::Stop, "Berhenti", &icons::STOP, loading, false, false),
+            b(Cmd::Refresh, "Segarkan", &icons::REFRESH, true, false, false),
+            b(Cmd::Home, "Beranda", &icons::HOME, true, false, false),
+            b(Cmd::Search, "Cari", &icons::SEARCH, true, false, true),
+            b(Cmd::FavPanel, "Favorit", &icons::FAVORITE, true, panel == Some(PanelKind::Favorites), false),
+            b(Cmd::HistPanel, "Riwayat", &icons::HISTORY, true, panel == Some(PanelKind::History), false),
+            b(Cmd::Reading, "Baca", &icons::READ, true, t.reading, true),
+            b(Cmd::Downloads, "Unduhan", &icons::DOWNLOAD, true, false, false),
+            b(Cmd::Render, "JS", &icons::JS, self.cfg.proxy_base().is_some(), via_js, false),
+        ]
+    }
+
     fn draw(&mut self, fb: &mut Fb, f: &mut Fonts) {
         let (w, h) = (self.w, self.h);
         fb.no_clip();
-        // Bilah tab.
-        fb.rect(0, 0, w, TABS_H, C_TAB);
-        let n = self.tabs.len() as i32;
-        let tw = ((w - 26) / n.max(1)).clamp(40, 200);
-        for (i, t) in self.tabs.iter().enumerate() {
-            let x = i as i32 * tw;
-            if x > w - 26 {
-                break;
-            }
-            let act = i == self.cur;
-            fb.rect(x + 1, 2, tw - 2, TABS_H - 2, if act { C_TAB_ACT } else { 0xbfcab6 });
-            let label = if t.loading.is_some() { format!("⏳ {}", t.title) } else { t.title.clone() };
-            f.draw(fb, x + 6, 16, &label, UI_SIZE, Face::Regular, if act { C_FG } else { 0x404040 }, tw - 26);
-            f.draw(fb, x + tw - 16, 16, "×", UI_SIZE, Face::Regular, C_DIM, 12);
-        }
-        let px = (n * tw).min(w - 24);
-        f.draw(fb, px + 6, 16, "+", 15, Face::Bold, C_FG, 20);
-        // Bilah alat.
-        let ty = TABS_H;
-        fb.rect(0, ty, w, TOOL_H, C_TAB_ACT);
-        fb.rect(0, ty + TOOL_H - 1, w, 1, 0xc8c8c4);
-        let t = &self.tabs[self.cur];
-        let can_back = t.hpos > 0;
-        let can_fwd = t.hpos + 1 < t.hist.len();
-        let loading = t.loading.is_some();
-        let btn = |fb: &mut Fb, f: &mut Fonts, x: i32, s: &str, on: bool| {
-            fb.rect(x, ty + 4, 24, 22, 0xececea);
-            fb.frame(x, ty + 4, 24, 22, 0xc4c4c0);
-            let sw = f.width(s, 15, Face::Regular);
-            f.draw(fb, x + (24 - sw) / 2, ty + 20, s, 15, Face::Regular, if on { C_FG } else { 0xb0b0b0 }, 24);
-        };
-        btn(fb, f, 4, "←", can_back);
-        btn(fb, f, 30, "→", can_fwd);
-        btn(fb, f, 56, if loading { "×" } else { "↻" }, true);
-        let ax = 86;
-        let aw = w - ax - 64;
-        fb.rect(ax, ty + 4, aw, 22, 0xffffff);
-        fb.frame(ax, ty + 4, aw, 22, if self.focus == Focus::Addr { C_FOCUS } else { 0xb8b8b4 });
+        chrome::menubar(fb, f, w, self.menu.as_ref().and_then(|m| m.bar));
+        chrome::toolbar(fb, f, self.tool_top(), w, &self.buttons());
+        // Bilah alamat.
+        let ay = self.addr_top();
+        fb.rect(0, ay, w, chrome::ADDR_H, chrome::FACE);
+        f.draw(fb, 8, ay + 17, "Alamat", chrome::UI, Face::Regular, C_FG, ADDR_X - 8);
+        let ax = ADDR_X;
+        let aw = (w - ax - GO_W - 6).max(40);
+        fb.rect(ax, ay + 2, aw, 21, 0xffffff);
+        chrome::sunken(fb, ax, ay + 2, aw, 21);
         {
             let e = &self.addr;
-            let shown = if self.focus != Focus::Addr && e.text.is_empty() { "Ketik alamat atau kata kunci" } else { &e.text };
-            let color = if self.focus != Focus::Addr && e.text.is_empty() { 0x909090 } else { C_FG };
+            let focused = self.focus == Focus::Addr;
+            let placeholder = !focused && e.text.is_empty();
+            let shown = if placeholder { "Ketik alamat atau kata kunci" } else { &e.text };
             // Gulir teks agar kursor terlihat.
             let cw = f.width(&e.text[..e.cur.min(e.text.len())], UI_SIZE, Face::Regular);
-            let off = if self.focus == Focus::Addr { (cw - (aw - 14)).max(0) } else { 0 };
-            fb.set_clip(ax + 2, ty + 5, aw - 4, 20);
-            if e.all && self.focus == Focus::Addr {
+            let off = if focused { (cw - (aw - 14)).max(0) } else { 0 };
+            fb.set_clip(ax + 2, ay + 4, aw - 4, 17);
+            if e.all && focused {
                 let tw = f.width(&e.text, UI_SIZE, Face::Regular);
-                fb.rect(ax + 5 - off, ty + 7, tw + 2, 16, 0xc6e0bd);
+                fb.rect(ax + 5 - off, ay + 4, tw + 2, 17, 0xc6e0bd);
             }
-            f.draw(fb, ax + 6 - off, ty + 20, shown, UI_SIZE, Face::Regular, color, i32::MAX / 2);
-            if self.focus == Focus::Addr {
-                fb.rect(ax + 6 + cw - off, ty + 7, 1, 16, C_FG);
+            f.draw(fb, ax + 6 - off, ay + 17, shown, UI_SIZE, Face::Regular, if placeholder { 0x808080 } else { C_FG }, i32::MAX / 2);
+            if focused {
+                fb.rect(ax + 6 + cw - off, ay + 5, 1, 15, C_FG);
             }
             fb.no_clip();
         }
-        // Tombol JS dan menu.
-        let jx = w - 58;
-        let mode_on = self.cfg.proxy_base().is_some();
-        fb.rect(jx, ty + 4, 26, 22, if t.page.as_ref().is_some_and(|p| p.via == Via::ProxyRender) { 0xcfe3c8 } else { 0xececea });
-        fb.frame(jx, ty + 4, 26, 22, 0xc4c4c0);
-        f.draw(fb, jx + 5, ty + 20, "JS", 12, Face::Bold, if mode_on { C_FG } else { 0xa8a8a8 }, 24);
-        btn(fb, f, w - 28, "≡", true);
+        let gx = w - GO_W - 2;
+        chrome::raised(fb, gx, ay + 2, GO_W, 21);
+        chrome::icon(fb, gx + 5, ay + 4, &icons::FORWARD, true);
+        f.draw(fb, gx + 25, ay + 17, "Buka", chrome::UI, Face::Regular, C_FG, GO_W - 25);
+        // Bilah tab (hanya bila lebih dari satu).
+        if self.tabs.len() > 1 {
+            let y = self.tabs_top();
+            fb.rect(0, y, w, chrome::TAB_H, chrome::FACE);
+            let n = self.tabs.len() as i32;
+            let tw = ((w - 26) / n.max(1)).clamp(40, 180);
+            for (i, t) in self.tabs.iter().enumerate() {
+                let x = i as i32 * tw;
+                if x > w - 26 {
+                    break;
+                }
+                let act = i == self.cur;
+                if act {
+                    fb.rect(x + 1, y, tw - 2, chrome::TAB_H, 0xffffff);
+                }
+                chrome::raised(fb, x + 1, y + 1, tw - 2, chrome::TAB_H - 1);
+                let label = if t.loading.is_some() { format!("⏳ {}", t.title) } else { t.title.clone() };
+                f.draw(fb, x + 7, y + 14, &label, chrome::UI, if act { Face::Bold } else { Face::Regular }, C_FG, tw - 27);
+                f.draw(fb, x + tw - 15, y + 14, "×", UI_SIZE, Face::Regular, C_DIM, 12);
+            }
+            let px = (n * tw).min(w - 24);
+            f.draw(fb, px + 8, y + 15, "+", 15, Face::Bold, C_FG, 18);
+        }
         // Bilah info.
         let top = self.content_top();
+        let t = &self.tabs[self.cur];
         if let Some((msg, _)) = t.page.as_ref().and_then(|p| p.info.as_ref()) {
-            let iy = TABS_H + TOOL_H;
+            let iy = self.chrome_h();
             fb.rect(0, iy, w, INFO_H, 0xfff1b8);
             fb.rect(0, iy + INFO_H - 1, w, 1, 0xe0c870);
             f.draw(fb, 8, iy + 15, msg, 12, Face::Regular, 0x403000, w - 30);
@@ -1050,11 +1112,12 @@ impl App {
         // Isi halaman.
         let ch = self.content_h();
         let pw = self.page_w();
-        fb.set_clip(0, top, pw, ch);
+        let ox = self.content_x();
+        fb.set_clip(ox, top, pw, ch);
         let t = &self.tabs[self.cur];
         match &t.page {
             Some(p) => {
-                fb.rect(0, top, pw, ch, p.lay.page_bg);
+                fb.rect(ox, top, pw, ch, p.lay.page_bg);
                 let (v0, v1) = (p.scroll, p.scroll + ch);
                 let dy = top - p.scroll;
                 for (idx, it) in p.lay.items.iter().enumerate() {
@@ -1063,8 +1126,9 @@ impl App {
                         continue;
                     }
                     match it {
-                        Item::Rect { x, y, w, h, color } => fb.rect(*x, y + dy, *w, *h, *color),
+                        Item::Rect { x, y, w, h, color } => fb.rect(x + ox, y + dy, *w, *h, *color),
                         Item::Text { x, y, base, w, h, text, size, face, color, deco, .. } => {
+                            let x = &(x + ox);
                             if p.find_hit == Some(idx) {
                                 fb.rect(*x - 1, y + dy, w + 2, *h, 0xffe060);
                             }
@@ -1077,6 +1141,7 @@ impl App {
                             }
                         }
                         Item::Img { x, y, w, h, img, link, alt } => {
+                            let x = &(x + ox);
                             let slot = &p.imgs[*img as usize];
                             match &slot.data {
                                 Some(im) => fb.blit(im, *x, y + dy, *w, *h),
@@ -1092,77 +1157,42 @@ impl App {
                                 fb.rect(*x, y + dy + h - 1, *w, 1, dom::LINK);
                             }
                         }
-                        Item::Ctrl { x, y, w, h, ctrl } => draw_ctrl(fb, f, &p.ctrls[*ctrl as usize], *x, y + dy, *w, *h, p.focus == Some(*ctrl)),
+                        Item::Ctrl { x, y, w, h, ctrl } => draw_ctrl(fb, f, &p.ctrls[*ctrl as usize], x + ox, y + dy, *w, *h, p.focus == Some(*ctrl)),
                     }
                 }
                 // Bilah gulir.
                 fb.no_clip();
-                fb.rect(pw, top, SCROLL_W, ch, 0xeeeeea);
+                let sx = ox + pw;
+                fb.rect(sx, top, SCROLL_W, ch, 0xe6ebe2);
                 if p.lay.height > ch {
                     let th = (ch as i64 * ch as i64 / p.lay.height as i64).max(20) as i32;
                     let ty2 = top + ((ch - th) as i64 * p.scroll as i64 / (p.lay.height - ch).max(1) as i64) as i32;
-                    fb.rect(pw + 2, ty2, SCROLL_W - 4, th, 0xa8a8a4);
+                    fb.rect(sx, ty2, SCROLL_W, th, chrome::FACE);
+                    chrome::raised(fb, sx, ty2, SCROLL_W, th);
                 }
             }
             None => {
-                fb.rect(0, top, pw, ch, 0xffffff);
+                fb.rect(ox, top, pw, ch, 0xffffff);
                 if let Some(l) = &t.loading {
-                    f.draw(fb, 20, top + 30, &format!("Memuat {l} …"), 14, Face::Regular, C_DIM, pw - 40);
+                    f.draw(fb, ox + 20, top + 30, &format!("Memuat {l} …"), 14, Face::Regular, C_DIM, pw - 40);
                 }
                 fb.no_clip();
-                fb.rect(pw, top, SCROLL_W, ch, 0xeeeeea);
+                fb.rect(ox + pw, top, SCROLL_W, ch, 0xe6ebe2);
             }
         }
         if let Some(err) = &t.error {
-            fb.rect(0, top, pw, 24, 0xf8d0d0);
-            f.draw(fb, 8, top + 17, err, 13, Face::Regular, 0x600000, pw - 16);
+            fb.rect(ox, top, pw, 24, 0xf8d0d0);
+            f.draw(fb, ox + 8, top + 17, err, 13, Face::Regular, 0x600000, pw - 16);
         }
-        // Bilah status.
-        let sy = h - STATUS_H;
-        fb.rect(0, sy, w, STATUS_H, C_BAR);
-        fb.rect(0, sy, w, 1, 0xc8c8c4);
-        let mode = match (self.cfg.proxy_base().is_some(), t.page.as_ref().map(|p| p.via)) {
-            (_, Some(Via::ProxyRender)) => "Proxy+JS",
-            (true, Some(Via::Direct)) if t.page.as_ref().is_some_and(|p| matches!(p.url.scheme(), "http" | "https")) => "Langsung*",
-            (true, _) => "Proxy",
-            (false, _) => "Langsung",
-        };
-        let mw = f.width(mode, 12, Face::Bold);
-        f.draw(fb, w - mw - 8, sy + 14, mode, 12, Face::Bold, if mode.starts_with("Proxy") { 0x206020 } else { 0x505050 }, mw + 2);
-        let status = if self.focus == Focus::Find {
-            let found = t.page.as_ref().is_some_and(|p| p.find_hit.is_some());
-            format!("Cari: {}▏ {}", self.find.text, if self.find.text.is_empty() || found { "" } else { "(tidak ditemukan)" })
-        } else if let Some(hv) = &self.hover {
-            hv.clone()
-        } else if let Some(l) = &t.loading {
-            format!("Memuat {l} …")
-        } else if t.pending > 0 {
-            format!("Memuat gambar… ({} tersisa)", t.pending)
-        } else if let Some(p) = &t.page {
-            let mut s = String::new();
-            if p.status >= 400 {
-                s = format!("HTTP {} · ", p.status);
-            }
-            s + &format!("{} tautan, {} gambar", p.lay.links.len(), p.imgs.iter().filter(|i| i.data.is_some()).count())
-        } else {
-            String::new()
-        };
-        f.draw(fb, 8, sy + 14, &status, 12, Face::Regular, C_FG, w - mw - 24);
-        // Menu.
-        if self.menu {
-            let mw2 = 280;
-            let mx = w - mw2 - 4;
-            let my = TABS_H + TOOL_H - 2;
-            let rh = 22;
-            fb.rect(mx, my, mw2, MENU.len() as i32 * rh + 6, 0xfdfdfb);
-            fb.frame(mx, my, mw2, MENU.len() as i32 * rh + 6, 0x909090);
-            for (i, (label, key)) in MENU.iter().enumerate() {
-                let yy = my + 3 + i as i32 * rh;
-                f.draw(fb, mx + 10, yy + 16, label, UI_SIZE, Face::Regular, C_FG, mw2 - 80);
-                let kw = f.width(key, 12, Face::Regular);
-                f.draw(fb, mx + mw2 - kw - 10, yy + 16, key, 12, Face::Regular, C_DIM, kw + 2);
-            }
+        fb.no_clip();
+        if let Some(p) = &self.panel {
+            p.draw(fb, f, top, self.content_h(), self.panel_hover);
         }
+        self.draw_status(fb, f, h - STATUS_H);
+        if let Some(m) = &self.menu {
+            m.draw(fb, f);
+        }
+        let t = &self.tabs[self.cur];
         // Daftar pilihan <select>.
         if let Some(pp) = &self.popup {
             if let Some(CtrlKind::Select(opts)) = t.page.as_ref().map(|p| &p.ctrls[pp.ctrl as usize].kind) {
@@ -1191,6 +1221,63 @@ impl App {
         }
     }
 
+    fn draw_status(&self, fb: &mut Fb, f: &mut Fonts, sy: i32) {
+        let w = self.w;
+        let t = &self.tabs[self.cur];
+        fb.rect(0, sy, w, STATUS_H, chrome::FACE);
+        let mode = match (self.cfg.proxy_base().is_some(), t.page.as_ref().map(|p| p.via)) {
+            (_, Some(Via::ProxyRender)) => "Proxy+JS",
+            (true, Some(Via::Direct)) if t.page.as_ref().is_some_and(|p| matches!(p.url.scheme(), "http" | "https")) => "Langsung*",
+            (true, _) => "Proxy",
+            (false, _) => "Langsung",
+        };
+        // Zona kanan: cara halaman diambil.
+        let zw = 92;
+        chrome::sunken(fb, w - zw, sy + 2, zw - 2, STATUS_H - 3);
+        f.draw(fb, w - zw + 7, sy + 14, mode, 12, Face::Bold, if mode.starts_with("Proxy") { 0x1f5a2a } else { C_FG }, zw - 12);
+        // Kemajuan pemuatan (digambar hanya saat ada perubahan, tanpa animasi).
+        let pw = 96;
+        let px = w - zw - pw - 2;
+        chrome::sunken(fb, px, sy + 2, pw, STATUS_H - 3);
+        let total = t.page.as_ref().map(|p| p.imgs.iter().filter(|i| i.info.show).count()).unwrap_or(0);
+        let blocks = if t.loading.is_some() {
+            2
+        } else if t.pending > 0 && total > 0 {
+            (total.saturating_sub(t.pending as usize) * 9 / total) as i32 + 1
+        } else {
+            0
+        };
+        for i in 0..blocks.min(10) {
+            fb.rect(px + 4 + i * 9, sy + 5, 7, STATUS_H - 9, 0x296931);
+        }
+        let status = if self.focus == Focus::Find {
+            let found = t.page.as_ref().is_some_and(|p| p.find_hit.is_some());
+            format!("Cari: {}▏ {}", self.find.text, if self.find.text.is_empty() || found { "" } else { "(tidak ditemukan)" })
+        } else if let Some(hv) = &self.hover {
+            hv.clone()
+        } else if let Some(n) = &self.notice {
+            n.clone()
+        } else if let Some(l) = &t.loading {
+            format!("Memuat {l} …")
+        } else if t.pending > 0 {
+            format!("Memuat gambar… ({} tersisa)", t.pending)
+        } else if let Some(p) = &t.page {
+            let mut s = String::new();
+            if p.status >= 400 {
+                s = format!("HTTP {} · ", p.status);
+            }
+            if t.reading {
+                s + "Mode baca (F9 untuk kembali)"
+            } else {
+                s + &format!("Selesai · {} tautan, {} gambar", p.lay.links.len(), p.imgs.iter().filter(|i| i.data.is_some()).count())
+            }
+        } else {
+            String::new()
+        };
+        chrome::sunken(fb, 1, sy + 2, px - 3, STATUS_H - 3);
+        f.draw(fb, 8, sy + 14, &status, 12, Face::Regular, C_FG, px - 16);
+    }
+
     /// Klik pada daftar <select>. true bila klik ditangani.
     fn popup_click(&mut self, x: i32, y: i32) -> bool {
         let Some(pp) = self.popup.take() else { return false };
@@ -1208,23 +1295,239 @@ impl App {
         true
     }
 
-    fn menu_action(&mut self, i: usize) {
-        self.menu = false;
-        match i {
-            0 => self.new_tab(None, true),
-            1 => self.bookmark(),
-            2 => self.navigate("about:bookmarks", None, true, false),
-            3 => self.navigate("about:history", None, true, false),
-            4 => self.render_reload(),
-            5 => {
+    fn open_panel(&mut self, kind: PanelKind) {
+        let mut items = config::read_list(if kind == PanelKind::Favorites { "bookmarks" } else { "history" });
+        items.reverse();
+        items.truncate(200);
+        self.panel = Some(Panel { kind, items, scroll: 0 });
+        self.panel_hover = None;
+    }
+
+    fn toggle_panel(&mut self, kind: PanelKind) {
+        if self.panel.as_ref().is_some_and(|p| p.kind == kind) {
+            self.panel = None;
+        } else {
+            self.open_panel(kind);
+        }
+    }
+
+    fn open_bar_menu(&mut self, fonts: &mut Fonts, i: usize) {
+        let t = &self.tabs[self.cur];
+        let has_page = t.page.is_some();
+        let (back, fwd) = (t.hpos > 0, t.hpos + 1 < t.hist.len());
+        let loading = t.loading.is_some() || t.pending > 0;
+        let entries = match i {
+            0 => vec![
+                Entry::new("Tab baru", "Ctrl+T", Cmd::NewTab),
+                Entry::new("Buka alamat…", "Ctrl+L", Cmd::OpenAddress),
+                Entry::new("Tutup tab", "Ctrl+W", Cmd::CloseTab),
+                Entry::sep(),
+                Entry::new("Daftar unduhan", "Ctrl+U", Cmd::Downloads),
+                Entry::sep(),
+                Entry::new("Keluar", "Ctrl+Q", Cmd::Quit),
+            ],
+            1 => vec![
+                Entry::new("Salin alamat", "", Cmd::CopyAddress).enabled(has_page),
+                Entry::new("Tempel ke alamat", "", Cmd::PasteAddress),
+                Entry::sep(),
+                Entry::new("Cari di halaman", "Ctrl+F", Cmd::Find).enabled(has_page),
+                Entry::new("Cari berikutnya", "F3", Cmd::FindNext).enabled(has_page),
+            ],
+            2 => vec![
+                Entry::new("Kembali", "Alt+←", Cmd::Back).enabled(back),
+                Entry::new("Maju", "Alt+→", Cmd::Forward).enabled(fwd),
+                Entry::new("Berhenti", "Esc", Cmd::Stop).enabled(loading),
+                Entry::new("Segarkan", "F5", Cmd::Refresh),
+                Entry::new("Beranda", "Alt+Home", Cmd::Home),
+                Entry::sep(),
+                Entry::new(if t.reading { "Tampilan biasa" } else { "Mode baca" }, "F9", Cmd::Reading).enabled(has_page),
+                Entry::new("Perbesar", "Ctrl++", Cmd::ZoomIn),
+                Entry::new("Perkecil", "Ctrl+-", Cmd::ZoomOut),
+                Entry::new("Ukuran normal", "Ctrl+0", Cmd::ZoomReset),
+                Entry::sep(),
+                Entry::new("Panel Favorit", "Ctrl+I", Cmd::FavPanel),
+                Entry::new("Panel Riwayat", "Ctrl+H", Cmd::HistPanel),
+            ],
+            3 => {
+                let mut v = vec![
+                    Entry::new("Tambah ke Favorit", "Ctrl+D", Cmd::AddFavorite).enabled(has_page),
+                    Entry::new("Atur Favorit…", "Ctrl+B", Cmd::OrganizeFavorites),
+                ];
+                let fav = config::read_list("bookmarks");
+                if !fav.is_empty() {
+                    v.push(Entry::sep());
+                    let room = ((self.h - chrome::MENU_H - 70) / chrome::ROW_H).clamp(1, 15) as usize;
+                    for (url, title) in fav.into_iter().rev().take(room) {
+                        let label = if title.is_empty() { url.clone() } else { title };
+                        v.push(Entry::new(label, "", Cmd::Go(url)));
+                    }
+                }
+                v
+            }
+            4 => vec![
+                Entry::new("Muat ulang dengan JavaScript", "Ctrl+J", Cmd::Render),
+                Entry::new("Buka langsung tanpa proxy", "", Cmd::Direct).enabled(self.cfg.proxy_base().is_some()),
+                Entry::new("Riwayat lengkap", "", Cmd::ShowHistory),
+                Entry::sep(),
+                Entry::new("Pengaturan…", "Ctrl+,", Cmd::Settings),
+            ],
+            _ => vec![Entry::new("Bantuan dan pintasan", "F1", Cmd::Help), Entry::new("Tentang Ruztpi Browser", "", Cmd::About)],
+        };
+        let x = chrome::menu_spans(fonts)[i].0;
+        let mut m = Menu { x, y: chrome::MENU_H - 2, w: 0, entries, sel: None, bar: Some(i) };
+        m.place(fonts, self.w, self.h);
+        self.menu = Some(m);
+        self.popup = None;
+    }
+
+    /// Indeks gambar di bawah penunjuk.
+    fn image_at(&self, x: i32, y: i32) -> Option<Url> {
+        let top = self.content_top();
+        let p = self.tabs[self.cur].page.as_ref()?;
+        let (x, py) = (x - self.content_x(), y - top + p.scroll);
+        p.lay.items.iter().rev().find_map(|it| match it {
+            Item::Img { x: ix, y: iy, w, h, img, .. } if x >= *ix && x < ix + w && py >= *iy && py < iy + h => {
+                p.doc.images.get(*img as usize).map(|r| r.url.clone())
+            }
+            _ => None,
+        })
+    }
+
+    fn open_context_menu(&mut self, fonts: &mut Fonts, x: i32, y: i32) {
+        let t = &self.tabs[self.cur];
+        let link = self.hit(x, y).filter(|b| b.ctrl == NONE).and_then(|b| self.link_url(&b));
+        let img = self.image_at(x, y);
+        let mut v = Vec::new();
+        if let Some(u) = link {
+            v.push(Entry::new("Buka tautan", "", Cmd::Go(u.clone())));
+            v.push(Entry::new("Buka di tab baru", "", Cmd::GoNewTab(u.clone())));
+            v.push(Entry::new("Salin alamat tautan", "", Cmd::Copy(u.clone())));
+            v.push(Entry::new("Simpan tautan", "", Cmd::Save(u.clone())).enabled(u.starts_with("http")));
+            v.push(Entry::sep());
+        }
+        if let Some(u) = img {
+            let remote = matches!(u.scheme(), "http" | "https");
+            let u = u.to_string();
+            v.push(Entry::new("Lihat di Picture Viewer", "", Cmd::ViewImage(u.clone())).enabled(remote || u.starts_with("file:")));
+            v.push(Entry::new("Buka gambar di tab baru", "", Cmd::GoNewTab(u.clone())));
+            v.push(Entry::new("Salin alamat gambar", "", Cmd::Copy(u.clone())));
+            v.push(Entry::new("Simpan gambar", "", Cmd::Save(u)).enabled(remote));
+            v.push(Entry::sep());
+        }
+        v.push(Entry::new("Kembali", "", Cmd::Back).enabled(t.hpos > 0));
+        v.push(Entry::new("Maju", "", Cmd::Forward).enabled(t.hpos + 1 < t.hist.len()));
+        v.push(Entry::new("Segarkan", "", Cmd::Refresh));
+        v.push(Entry::sep());
+        v.push(Entry::new("Tambah ke Favorit", "", Cmd::AddFavorite).enabled(t.page.is_some()));
+        v.push(Entry::new(if t.reading { "Tampilan biasa" } else { "Mode baca" }, "", Cmd::Reading).enabled(t.page.is_some()));
+        let mut m = Menu { x, y, w: 0, entries: v, sel: None, bar: None };
+        m.place(fonts, self.w, self.h);
+        self.menu = Some(m);
+        self.popup = None;
+    }
+
+    fn save(&mut self, url: &str, view: bool) {
+        let Ok(url) = Url::parse(url) else { return };
+        if view && url.scheme() == "file" {
+            let res = url.to_file_path().map(|p| p.display().to_string()).map_err(|_| "alamat berkas rusak".to_string());
+            self.on_saved(res, true);
+            return;
+        }
+        self.notice = Some("Mengunduh…".into());
+        // Tab 0 tidak pernah dipakai, jadi unduhan tidak ikut batal saat pindah halaman.
+        let gen = Arc::new(AtomicU64::new(0));
+        self.net.submit(Req { tab: 0, gen: 0, cur_gen: gen, url, kind: ReqKind::Save { view }, width: self.page_w(), cfg: self.cfg.clone() });
+    }
+
+    fn stop(&mut self) {
+        let t = self.tab();
+        if t.loading.is_some() || t.pending > 0 {
+            t.gen.fetch_add(1, Ordering::Relaxed);
+            let had = t.loading.take().is_some();
+            t.pending = 0;
+            if had {
+                self.sync_addr();
+            }
+        }
+    }
+
+    fn start_typing_address(&mut self, clear: bool) {
+        self.focus = Focus::Addr;
+        if clear {
+            self.addr.set("");
+        } else {
+            self.addr.all = true;
+            self.addr.cur = self.addr.text.len();
+        }
+    }
+
+    fn run(&mut self, cmd: Cmd) {
+        self.menu = None;
+        self.notice = None;
+        match cmd {
+            Cmd::NewTab => {
+                self.new_tab(None, true);
+                self.start_typing_address(true);
+            }
+            Cmd::CloseTab => self.close_tab(self.cur),
+            Cmd::OpenAddress => self.start_typing_address(false),
+            Cmd::Quit => self.quit = true,
+            Cmd::CopyAddress => {
+                if let Some(p) = &self.tabs[self.cur].page {
+                    self.clip_req = Some(ClipReq::Copy(p.url.to_string()));
+                }
+            }
+            Cmd::PasteAddress => {
+                self.start_typing_address(false);
+                self.clip_req = Some(ClipReq::PasteAddress);
+            }
+            Cmd::Find => {
+                self.focus = Focus::Find;
+                self.find.all = true;
+            }
+            Cmd::FindNext => self.find_next(),
+            Cmd::Back => self.go_hist(-1),
+            Cmd::Forward => self.go_hist(1),
+            Cmd::Stop => self.stop(),
+            Cmd::Refresh => self.reload(false),
+            Cmd::Home => {
+                let u = self.cfg.home.clone();
+                self.navigate(&u, None, true, false);
+            }
+            Cmd::Search => {
+                self.start_typing_address(true);
+                self.notice = Some("Ketik kata kunci di bilah alamat lalu tekan Enter".into());
+            }
+            Cmd::ZoomIn => self.zoom = (self.zoom + 0.1).min(2.5),
+            Cmd::ZoomOut => self.zoom = (self.zoom - 0.1).max(0.6),
+            Cmd::ZoomReset => self.zoom = 1.0,
+            Cmd::Reading => {
+                let t = self.tab();
+                if t.page.is_some() {
+                    t.reading = !t.reading;
+                }
+            }
+            Cmd::FavPanel => self.toggle_panel(PanelKind::Favorites),
+            Cmd::HistPanel => self.toggle_panel(PanelKind::History),
+            Cmd::Downloads => self.navigate("about:downloads", None, true, false),
+            Cmd::AddFavorite => self.bookmark(),
+            Cmd::OrganizeFavorites => self.navigate("about:bookmarks", None, true, false),
+            Cmd::ShowHistory => self.navigate("about:history", None, true, false),
+            Cmd::Render => self.render_reload(),
+            Cmd::Direct => {
                 if let Some(e) = self.tabs[self.cur].hist.get(self.tabs[self.cur].hpos) {
                     let u = e.url.clone();
                     self.navigate_ex(&u, None, false, false, true);
                 }
             }
-            6 => self.navigate("about:settings", None, true, false),
-            7 => self.navigate("about:help", None, true, false),
-            _ => self.quit = true,
+            Cmd::Settings => self.navigate("about:settings", None, true, false),
+            Cmd::Help => self.navigate("about:help", None, true, false),
+            Cmd::About => self.navigate("about:tentang", None, true, false),
+            Cmd::Go(u) => self.navigate(&u, None, true, false),
+            Cmd::GoNewTab(u) => self.new_tab(Some(u), false),
+            Cmd::Copy(u) => self.clip_req = Some(ClipReq::Copy(u)),
+            Cmd::Save(u) => self.save(&u, false),
+            Cmd::ViewImage(u) => self.save(&u, true),
         }
     }
 
@@ -1241,9 +1544,11 @@ impl App {
     fn hit(&self, x: i32, y: i32) -> Option<layout::HitBox> {
         let top = self.content_top();
         let p = self.tabs[self.cur].page.as_ref()?;
-        if y < top || y >= top + self.content_h() || x >= self.page_w() {
+        let ox = self.content_x();
+        if y < top || y >= top + self.content_h() || x < ox || x >= ox + self.page_w() {
             return None;
         }
+        let x = x - ox;
         let py = y - top + p.scroll;
         p.lay.boxes.iter().rev().find(|b| x >= b.x && x < b.x + b.w && py >= b.y && py < b.y + b.h).copied()
     }
@@ -1252,6 +1557,18 @@ impl App {
         let p = self.tabs[self.cur].page.as_ref()?;
         p.lay.links.get(b.link as usize).cloned()
     }
+}
+
+/// Jalankan Ruztpi Picture Viewer (rpv) untuk sebuah berkas.
+fn open_viewer(path: &str) -> Result<(), String> {
+    for exe in ["rpv", "oldraspi-picture-viewer"] {
+        if let Ok(mut child) = std::process::Command::new(exe).arg(path).spawn() {
+            // Tunggu di utas lain agar tidak menjadi proses zombi.
+            std::thread::spawn(move || child.wait());
+            return Ok(());
+        }
+    }
+    Err("Picture Viewer (rpv) belum terpasang.".into())
 }
 
 fn draw_ctrl(fb: &mut Fb, f: &mut Fonts, c: &Control, x: i32, y: i32, w: i32, h: i32, focus: bool) {
@@ -1514,7 +1831,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         addr: Edit::default(),
         find: Edit::default(),
         focus: Focus::Page,
-        menu: false,
+        menu: None,
+        panel: None,
+        panel_hover: None,
+        notice: None,
+        clip_req: None,
         popup: None,
         hover: None,
         zoom: 1.0,
@@ -1555,7 +1876,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => {
                 if dirty {
                     conn.poll_for_event()?
-                } else if app.busy() {
+                } else if app.busy() || app.notice.as_deref() == Some("Mengunduh…") {
                     match conn.poll_for_event()? {
                         Some(e) => Some(e),
                         None => {
@@ -1569,6 +1890,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         if let Some(ev) = ev {
+            // Peristiwa yang tidak mengubah apa pun tidak boleh membatalkan gambar ulang yang tertunda.
+            let was = dirty;
             dirty = true;
             match ev {
                 Event::Expose(e) if e.count == 0 => pres.invalidate(),
@@ -1601,7 +1924,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     conn.send_event(false, r.requestor, EventMask::NO_EVENT, n)?;
                     conn.flush()?;
-                    dirty = false;
+                    dirty = was;
                 }
                 Event::MotionNotify(m) => {
                     // Lewati gerakan beruntun; ambil posisi terakhir saja.
@@ -1627,41 +1950,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         continue;
                     }
+                    if let Some(menu) = app.menu.as_mut() {
+                        // Sorot entri menu; geser di bilah menu membuka menu sebelahnya.
+                        let over = chrome::menu_spans(&mut fonts).iter().position(|&(mx, mw)| y < chrome::MENU_H && x >= mx && x < mx + mw);
+                        match (menu.bar, over) {
+                            (Some(cur), Some(i)) if i != cur => app.open_bar_menu(&mut fonts, i),
+                            _ => {
+                                let sel = menu.index_at(x, y);
+                                if sel == menu.sel {
+                                    dirty = was;
+                                }
+                                menu.sel = sel;
+                            }
+                        }
+                        continue;
+                    }
+                    let top = app.content_top();
+                    let panel_hover = app.panel.as_ref().filter(|_| y >= top && y < app.h - STATUS_H).and_then(|p| p.item_at(x, y - top));
+                    let panel_changed = panel_hover != app.panel_hover;
+                    app.panel_hover = panel_hover;
                     let hb = app.hit(x, y);
-                    let new_hover = hb.and_then(|b| if b.ctrl == NONE { app.link_url(&b) } else { None });
+                    let new_hover = hb
+                        .and_then(|b| if b.ctrl == NONE { app.link_url(&b) } else { None })
+                        .or_else(|| panel_hover.and_then(|i| app.panel.as_ref().map(|p| p.items[i].0.clone())));
                     let want = match hb {
                         Some(b) if b.ctrl != NONE => {
                             let p = app.tabs[app.cur].page.as_ref().unwrap();
                             if matches!(p.ctrls[b.ctrl as usize].kind, CtrlKind::Text { .. } | CtrlKind::Area) { cur_text } else { cur_hand }
                         }
                         Some(_) => cur_hand,
+                        None if panel_hover.is_some() => cur_hand,
                         None => {
-                            let ax = 86;
-                            if y >= TABS_H && y < TABS_H + TOOL_H && x >= ax && x < app.w - 64 { cur_text } else { cur_arrow }
+                            let ay = app.addr_top();
+                            if y >= ay && y < ay + chrome::ADDR_H && x >= ADDR_X && x < app.w - GO_W - 6 { cur_text } else { cur_arrow }
                         }
                     };
                     if want != cursor_now {
                         conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().cursor(want))?;
                         cursor_now = want;
                     }
-                    if new_hover == app.hover {
-                        dirty = false;
+                    if new_hover == app.hover && !panel_changed {
+                        dirty = was;
                     }
                     app.hover = new_hover;
                 }
                 Event::ButtonRelease(_) => {
                     drag_scroll = None;
-                    dirty = false;
+                    dirty = was;
                 }
                 Event::ButtonPress(b) => {
                     let (x, y) = (b.event_x as i32, b.event_y as i32);
                     let btn = b.detail;
+                    let top = app.content_top();
                     if btn == 4 || btn == 5 {
-                        let d = if btn == 4 { -1 } else { 1 };
-                        if let Some(pp) = app.popup.as_mut() {
-                            pp.scroll = (pp.scroll as i64 + d * 3).max(0) as usize;
+                        let d: i32 = if btn == 4 { -1 } else { 1 };
+                        if app.menu.is_some() {
+                            app.menu = None;
+                        } else if let Some(pp) = app.popup.as_mut() {
+                            pp.scroll = (pp.scroll as i64 + d as i64 * 3).max(0) as usize;
+                        } else if x < app.content_x() && y >= top {
+                            if let Some(p) = app.panel.as_mut() {
+                                p.scroll = (p.scroll as i64 + d as i64 * 3).clamp(0, p.items.len().saturating_sub(1) as i64) as usize;
+                            }
                         } else {
-                            app.scroll_by(d as i32 * 60);
+                            app.scroll_by(d * 60);
                         }
                         continue;
                     }
@@ -1670,24 +2022,80 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                     app.popup = None;
-                    if app.menu {
-                        let mw2 = 280;
-                        let mx = app.w - mw2 - 4;
-                        let my = TABS_H + TOOL_H - 2;
-                        app.menu = false;
-                        if x >= mx && y >= my + 3 {
-                            let i = ((y - my - 3) / 22) as usize;
-                            if i < MENU.len() {
-                                app.menu_action(i);
+                    let dbl = btn == 1 && b.time.wrapping_sub(last_click.0) < 400 && (x - last_click.1).abs() < 4 && (y - last_click.2).abs() < 4;
+                    last_click = (b.time, x, y);
+                    let title_at = chrome::menu_spans(&mut fonts).iter().position(|&(mx, mw)| y < chrome::MENU_H && x >= mx && x < mx + mw);
+                    if let Some(menu) = app.menu.as_ref() {
+                        if menu.contains(x, y) {
+                            if let Some(cmd) = menu.index_at(x, y).and_then(|i| menu.entries[i].cmd.clone()) {
+                                app.run(cmd);
+                            }
+                        } else {
+                            // Klik judul yang sama atau di luar menu: tutup.
+                            let cur = menu.bar;
+                            app.menu = None;
+                            if let Some(i) = title_at {
+                                if cur != Some(i) {
+                                    app.open_bar_menu(&mut fonts, i);
+                                }
                             }
                         }
                         continue;
                     }
-                    let dbl = btn == 1 && b.time.wrapping_sub(last_click.0) < 400 && (x - last_click.1).abs() < 4 && (y - last_click.2).abs() < 4;
-                    last_click = (b.time, x, y);
-                    if y < TABS_H {
+                    if y < chrome::MENU_H {
+                        if let Some(i) = title_at {
+                            app.open_bar_menu(&mut fonts, i);
+                        }
+                        continue;
+                    }
+                    if y < app.addr_top() {
+                        let buttons = app.buttons();
+                        let (spans, _) = chrome::button_spans(&mut fonts, &buttons, app.w);
+                        if let Some((btn_, _)) = buttons.iter().zip(&spans).find(|(_, &(bx, bw))| x >= bx && x < bx + bw) {
+                            if btn_.enabled || btn_.cmd == Cmd::Render {
+                                let cmd = btn_.cmd.clone();
+                                app.run(cmd);
+                            }
+                        }
+                        continue;
+                    }
+                    if y < app.tabs_top() {
+                        if x >= app.w - GO_W - 2 {
+                            let u = app.to_url(&app.addr.text.clone());
+                            if !app.addr.text.trim().is_empty() {
+                                app.focus = Focus::Page;
+                                app.navigate(&u, None, true, false);
+                            }
+                        } else if x >= ADDR_X {
+                            if btn == 2 {
+                                app.start_typing_address(true);
+                                if let Some(s) = get_selection(&conn, win, AtomEnum::PRIMARY.into(), utf8, sel_prop, &mut queue) {
+                                    app.addr.insert(s.trim());
+                                }
+                            } else if app.focus != Focus::Addr || dbl {
+                                app.start_typing_address(false);
+                            } else {
+                                // Letakkan kursor di posisi klik.
+                                let rel = x - ADDR_X - 6;
+                                let mut acc = 0;
+                                let mut pos = app.addr.text.len();
+                                for (i, c) in app.addr.text.char_indices() {
+                                    let cw = fonts.char_w(c, UI_SIZE, Face::Regular);
+                                    if acc + cw / 2 > rel {
+                                        pos = i;
+                                        break;
+                                    }
+                                    acc += cw;
+                                }
+                                app.addr.cur = pos;
+                                app.addr.all = false;
+                            }
+                        }
+                        continue;
+                    }
+                    if y < app.chrome_h() {
                         let n = app.tabs.len() as i32;
-                        let tw = ((app.w - 26) / n.max(1)).clamp(40, 200);
+                        let tw = ((app.w - 26) / n.max(1)).clamp(40, 180);
                         let i = (x / tw) as usize;
                         if i < app.tabs.len() && x < n * tw {
                             if btn == 2 || x > (i as i32 + 1) * tw - 18 {
@@ -1697,58 +2105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 app.sync_addr();
                             }
                         } else if x >= (n * tw).min(app.w - 24) && x < (n * tw).min(app.w - 24) + 22 {
-                            app.new_tab(None, true);
-                            app.focus = Focus::Addr;
-                            app.addr.set("");
-                        }
-                        continue;
-                    }
-                    if y < TABS_H + TOOL_H {
-                        match x {
-                            4..=27 => app.go_hist(-1),
-                            30..=53 => app.go_hist(1),
-                            56..=79 => {
-                                if app.tabs[app.cur].loading.is_some() {
-                                    let t = app.tab();
-                                    t.gen.fetch_add(1, Ordering::Relaxed);
-                                    t.loading = None;
-                                    t.pending = 0;
-                                    app.sync_addr();
-                                } else {
-                                    app.reload(false);
-                                }
-                            }
-                            _ if x >= app.w - 58 && x < app.w - 32 => app.render_reload(),
-                            _ if x >= app.w - 28 => app.menu = !app.menu,
-                            _ if x >= 86 => {
-                                if btn == 2 {
-                                    app.focus = Focus::Addr;
-                                    app.addr.set("");
-                                    if let Some(s) = get_selection(&conn, win, AtomEnum::PRIMARY.into(), utf8, sel_prop, &mut queue) {
-                                        app.addr.insert(s.trim());
-                                    }
-                                } else if app.focus != Focus::Addr || dbl {
-                                    app.focus = Focus::Addr;
-                                    app.addr.all = true;
-                                    app.addr.cur = app.addr.text.len();
-                                } else {
-                                    // Letakkan kursor di posisi klik.
-                                    let rel = x - 92;
-                                    let mut acc = 0;
-                                    let mut pos = app.addr.text.len();
-                                    for (i, c) in app.addr.text.char_indices() {
-                                        let cw = fonts.char_w(c, UI_SIZE, Face::Regular);
-                                        if acc + cw / 2 > rel {
-                                            pos = i;
-                                            break;
-                                        }
-                                        acc += cw;
-                                    }
-                                    app.addr.cur = pos;
-                                    app.addr.all = false;
-                                }
-                            }
-                            _ => {}
+                            app.run(Cmd::NewTab);
                         }
                         continue;
                     }
@@ -1758,8 +2115,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             app.sync_addr();
                         }
                     }
-                    let top = app.content_top();
-                    if top > TABS_H + TOOL_H && y < top {
+                    app.notice = None;
+                    if top > app.chrome_h() && y < top {
                         if x > app.w - 24 {
                             if let Some(p) = app.tab().page.as_mut() {
                                 p.info = None;
@@ -1769,7 +2126,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         continue;
                     }
-                    if x >= app.page_w() && y < app.h - STATUS_H {
+                    if x < app.content_x() && y < app.h - STATUS_H {
+                        if chrome::Panel::close_hit(x, y - top) {
+                            app.panel = None;
+                        } else if let Some(u) = app.panel.as_ref().and_then(|p| p.item_at(x, y - top).map(|i| p.items[i].0.clone())) {
+                            app.run(if btn == 2 { Cmd::GoNewTab(u) } else { Cmd::Go(u) });
+                        }
+                        continue;
+                    }
+                    if btn == 3 && y >= top && y < app.h - STATUS_H && x < app.content_x() + app.page_w() {
+                        app.open_context_menu(&mut fonts, x, y);
+                        continue;
+                    }
+                    if x >= app.content_x() + app.page_w() && y < app.h - STATUS_H {
                         // Bilah gulir: klik memindah langsung, lalu seret.
                         let ch = app.content_h();
                         if let Some(p) = app.tab().page.as_mut() {
@@ -1785,7 +2154,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     match app.hit(x, y) {
                         Some(hb) if hb.ctrl != NONE && btn == 1 => {
                             let sy = hb.y + hb.h - app.tabs[app.cur].page.as_ref().map(|p| p.scroll).unwrap_or(0) + top;
-                            app.activate_ctrl(hb.ctrl, hb.x, sy);
+                            let ox = app.content_x();
+                            app.activate_ctrl(hb.ctrl, hb.x + ox, sy);
                         }
                         Some(hb) if hb.ctrl != NONE && btn == 2 => {
                             app.activate_ctrl(hb.ctrl, hb.x, 0);
@@ -1820,8 +2190,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let (shift, ctrl, alt) = (st & 1 != 0, st & 4 != 0, st & 8 != 0);
                     let ch = ks_char(ks);
                     let ksl = if (0x41..=0x5a).contains(&ks) { ks + 0x20 } else { ks };
-                    if app.menu && ks == 0xff1b {
-                        app.menu = false;
+                    if let Some(menu) = app.menu.as_mut() {
+                        let bar = menu.bar;
+                        match ks {
+                            0xff1b => app.menu = None,
+                            0xff52 => menu.step(-1),
+                            0xff54 => menu.step(1),
+                            0xff51 | 0xff53 => {
+                                if let Some(i) = bar {
+                                    let n = chrome::MENUS.len();
+                                    let next = if ks == 0xff51 { (i + n - 1) % n } else { (i + 1) % n };
+                                    app.open_bar_menu(&mut fonts, next);
+                                    if let Some(m) = app.menu.as_mut() {
+                                        m.step(1);
+                                    }
+                                }
+                            }
+                            0xff0d | 0xff8d | 0x20 => {
+                                if let Some(cmd) = menu.sel.and_then(|i| menu.entries[i].cmd.clone()) {
+                                    app.run(cmd);
+                                }
+                            }
+                            _ => app.menu = None,
+                        }
+                        continue;
+                    }
+                    // Alt+huruf dan F10 membuka bilah menu.
+                    let bar_key = if alt && !ctrl { chrome::MENUS.iter().position(|m| m.1 as u32 == ksl) } else if ks == 0xffc7 { Some(0) } else { None };
+                    if let Some(i) = bar_key {
+                        app.open_bar_menu(&mut fonts, i);
+                        if let Some(m) = app.menu.as_mut() {
+                            m.step(1);
+                        }
                         continue;
                     }
                     if app.popup.is_some() {
@@ -1850,104 +2250,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                     // Pintasan global.
-                    let handled = match (ksl, ctrl, alt) {
-                        (0x74, true, _) => {
-                            app.new_tab(None, true);
-                            app.focus = Focus::Addr;
-                            app.addr.set("");
-                            true
-                        }
-                        (0x77, true, _) => {
-                            app.close_tab(app.cur);
-                            true
-                        }
-                        (0x71, true, _) => {
-                            app.quit = true;
-                            true
-                        }
-                        (0x6c, true, _) | (0xffc3, _, _) => {
-                            app.focus = Focus::Addr;
-                            app.addr.all = true;
-                            app.addr.cur = app.addr.text.len();
-                            true
-                        }
-                        (0xff09 | 0xfe20, true, _) | (0xff56, true, _) | (0xff55, true, _) => {
-                            let n = app.tabs.len();
-                            let back = shift || ks == 0xff55 || ks == 0xfe20;
-                            app.cur = if back { (app.cur + n - 1) % n } else { (app.cur + 1) % n };
-                            app.sync_addr();
-                            true
-                        }
-                        (0x31..=0x39, false, true) => {
-                            let i = (ksl - 0x31) as usize;
-                            if i < app.tabs.len() {
-                                app.cur = i;
+                    let cmd = match (ksl, ctrl, alt) {
+                        (0x74, true, _) => Some(Cmd::NewTab),
+                        (0x77, true, _) => Some(Cmd::CloseTab),
+                        (0x71, true, _) => Some(Cmd::Quit),
+                        (0x6c, true, _) | (0xffc3, _, _) => Some(Cmd::OpenAddress),
+                        (0xff51, false, true) => Some(Cmd::Back),
+                        (0xff53, false, true) => Some(Cmd::Forward),
+                        (0xff50, false, true) => Some(Cmd::Home),
+                        (0xffc2, ..) | (0x72, true, _) => Some(Cmd::Refresh),
+                        (0x6a, true, _) => Some(Cmd::Render),
+                        (0x64, true, _) => Some(Cmd::AddFavorite),
+                        (0x62, true, _) => Some(Cmd::OrganizeFavorites),
+                        (0x69, true, _) => Some(Cmd::FavPanel),
+                        (0x68, true, _) => Some(Cmd::HistPanel),
+                        (0x75, true, _) => Some(Cmd::Downloads),
+                        (0x2c, true, _) => Some(Cmd::Settings),
+                        (0xffbe, ..) => Some(Cmd::Help),
+                        (0xffc6, ..) => Some(Cmd::Reading),
+                        (0x66, true, _) => Some(Cmd::Find),
+                        (0xffc0, ..) => Some(Cmd::FindNext),
+                        (0x3d | 0x2b, true, _) => Some(Cmd::ZoomIn),
+                        (0x2d, true, _) => Some(Cmd::ZoomOut),
+                        (0x30, true, _) => Some(Cmd::ZoomReset),
+                        _ => None,
+                    };
+                    let handled = if let Some(cmd) = cmd {
+                        app.run(cmd);
+                        true
+                    } else {
+                        match (ksl, ctrl, alt) {
+                            (0xff09 | 0xfe20, true, _) | (0xff56, true, _) | (0xff55, true, _) => {
+                                let n = app.tabs.len();
+                                let back = shift || ks == 0xff55 || ks == 0xfe20;
+                                app.cur = if back { (app.cur + n - 1) % n } else { (app.cur + 1) % n };
                                 app.sync_addr();
+                                true
                             }
-                            true
+                            (0x31..=0x39, false, true) => {
+                                let i = (ksl - 0x31) as usize;
+                                if i < app.tabs.len() {
+                                    app.cur = i;
+                                    app.sync_addr();
+                                }
+                                true
+                            }
+                            _ => false,
                         }
-                        (0xff51, false, true) => {
-                            app.go_hist(-1);
-                            true
-                        }
-                        (0xff53, false, true) => {
-                            app.go_hist(1);
-                            true
-                        }
-                        (0xffc2, ..) | (0x72, true, _) => {
-                            app.reload(false);
-                            true
-                        }
-                        (0x6a, true, _) => {
-                            app.render_reload();
-                            true
-                        }
-                        (0x64, true, _) => {
-                            app.bookmark();
-                            true
-                        }
-                        (0x62, true, _) => {
-                            app.navigate("about:bookmarks", None, true, false);
-                            true
-                        }
-                        (0x68, true, _) => {
-                            app.navigate("about:history", None, true, false);
-                            true
-                        }
-                        (0x2c, true, _) => {
-                            app.navigate("about:settings", None, true, false);
-                            true
-                        }
-                        (0xffbe, ..) => {
-                            app.navigate("about:help", None, true, false);
-                            true
-                        }
-                        (0xffc7, ..) => {
-                            app.menu = !app.menu;
-                            true
-                        }
-                        (0x66, true, _) => {
-                            app.focus = Focus::Find;
-                            app.find.all = true;
-                            true
-                        }
-                        (0xffc0, ..) => {
-                            app.find_next();
-                            true
-                        }
-                        (0x3d | 0x2b, true, _) => {
-                            app.zoom = (app.zoom + 0.1).min(2.5);
-                            true
-                        }
-                        (0x2d, true, _) => {
-                            app.zoom = (app.zoom - 0.1).max(0.6);
-                            true
-                        }
-                        (0x30, true, _) => {
-                            app.zoom = 1.0;
-                            true
-                        }
-                        _ => false,
                     };
                     if handled {
                         continue;
@@ -2033,29 +2382,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 0xff50 if !has_focus => app.scroll_by(i32::MIN / 2),
                                 0xff57 if !has_focus => app.scroll_by(i32::MAX / 2),
                                 0xff08 => app.go_hist(-1),
-                                0xff1b => {
-                                    let t = app.tab();
-                                    if t.loading.is_some() || t.pending > 0 {
-                                        t.gen.fetch_add(1, Ordering::Relaxed);
-                                        let had = t.loading.take().is_some();
-                                        t.pending = 0;
-                                        if had {
-                                            app.sync_addr();
-                                        }
-                                    }
-                                }
+                                0xff1b => app.stop(),
                                 _ => {}
                             }
                         }
                     }
                 }
                 _ => {
-                    dirty = false;
+                    dirty = was;
                 }
             }
-            if !queue.is_empty() {
-                continue;
+        }
+        match app.clip_req.take() {
+            Some(ClipReq::Copy(text)) => {
+                app.sel_text = text;
+                conn.set_selection_owner(win, clipboard, x11rb::CURRENT_TIME)?;
+                conn.set_selection_owner(win, u32::from(AtomEnum::PRIMARY), x11rb::CURRENT_TIME)?;
+                app.notice = Some("Alamat disalin".into());
+                dirty = true;
             }
+            Some(ClipReq::PasteAddress) => {
+                if let Some(s) = get_selection(&conn, win, clipboard, utf8, sel_prop, &mut queue) {
+                    app.addr.insert(s.trim());
+                    dirty = true;
+                }
+            }
+            None => {}
+        }
+        if !queue.is_empty() {
+            continue;
         }
         if dirty {
             // Tata ulang karena gambar tiba: dibatasi agar CPU lambat tidak terus menghitung ulang.
