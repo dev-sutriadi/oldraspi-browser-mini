@@ -1,4 +1,4 @@
-# rbrowse — peramban ringan untuk Raspberry Pi 1
+# Ruztpi Browser (`rbrowse`)
 
 Peramban web dalam Rust untuk Pi 1 (ARMv6, 256–512 MB RAM, tanpa GPU). X11 murni (x11rb), render CPU,
 font DejaVu dibaca saat jalan (ab_glyph), TLS lewat rustls + ring. Satu biner statis ±2,8 MB, tanpa GTK/Qt.

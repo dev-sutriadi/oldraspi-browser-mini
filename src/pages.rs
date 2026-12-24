@@ -37,7 +37,7 @@ pub fn page(path: &str, query: &str, cfg: &Config, msg: Option<&str>) -> String 
 fn mode_box(cfg: &Config) -> String {
     match cfg.proxy_base() {
         None => "<div class=box><b>Server proxy: belum diisi (mode langsung).</b><br>
-            rbrowse mengambil halaman sendiri langsung dari internet, memakai CSS dasar, gambar, dan formulir,
+            Ruztpi Browser mengambil halaman sendiri langsung dari internet, memakai CSS dasar, gambar, dan formulir,
             tetapi <b>tidak menjalankan JavaScript</b>. Situs berita, Wikipedia, forum, dan mesin pencari versi ringan
             tampil baik. Situs berat yang isinya dibuat JavaScript (aplikasi web, sebagian toko daring, media sosial)
             mungkin kosong atau berantakan.<br>
@@ -55,7 +55,7 @@ fn mode_box(cfg: &Config) -> String {
 }
 
 fn start(cfg: &Config) -> String {
-    let mut s = String::from("<h1>rbrowse</h1><p>Peramban ringan untuk Raspberry Pi 1.</p>");
+    let mut s = String::from("<h1>Ruztpi Browser</h1><p>Peramban ringan untuk Raspberry Pi 1.</p>");
     s += &mode_box(cfg);
     s += "<form action=\"about:search\" method=get><p><input name=q size=40 placeholder=\"Cari di web\"> <input type=submit value=Cari></p></form>";
     let bm = config::read_list("bookmarks");
@@ -84,7 +84,7 @@ fn settings(cfg: &Config, msg: Option<&str>) -> String {
 <p>Alamat server<br><input name=proxy size=48 value=\"{}\" placeholder=\"kosong = mode langsung, mis. https://rbrowse.nama.workers.dev\"></p>
 <p>Kunci akses (ACCESS_KEY yang Anda set di Worker)<br><input type=password name=key size=48 value=\"{}\"></p>
 <p><input type=checkbox name=render value=1{}> Selalu pakai Browser Rendering (JavaScript dijalankan di Cloudflare; lambat, jatah gratis 10 menit per hari)</p>
-<p class=kecil>Bila alamat server dikosongkan, rbrowse tetap bekerja sebagai peramban langsung tanpa JavaScript.</p>
+<p class=kecil>Bila alamat server dikosongkan, Ruztpi Browser tetap bekerja sebagai peramban langsung tanpa JavaScript.</p>
 <h3>Tampilan</h3>
 <p><input type=checkbox name=images value=1{}> Muat gambar &nbsp; maksimal <input name=max_images size=4 value=\"{}\"> gambar per halaman</p>
 <p><input type=checkbox name=css value=1{}> Pakai CSS situs (warna, sembunyikan menu tersembunyi)</p>
@@ -195,7 +195,7 @@ fn help() -> String {
 <tr><td>Ctrl+Q</td><td>Keluar</td></tr>
 </table>
 <h3>Mode langsung dan mode proxy</h3>
-<p>Tanpa alamat server proxy, rbrowse mengambil halaman sendiri (HTTPS lewat rustls) dan menampilkannya tanpa
+<p>Tanpa alamat server proxy, Ruztpi Browser mengambil halaman sendiri (HTTPS lewat rustls) dan menampilkannya tanpa
 JavaScript. Dengan alamat server, setiap halaman diambil oleh Cloudflare Worker milik Anda, dibuang skrip dan
 elemen beratnya, gambar diperkecil bila bisa, lalu dikirim ke Pi. Ctrl+J memakai Browser Rendering Cloudflare
 untuk menjalankan JavaScript situs di server.</p>
