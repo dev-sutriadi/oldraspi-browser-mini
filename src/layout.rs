@@ -81,10 +81,16 @@ struct L<'a> {
     link: u32,
     marker: Option<(String, Style)>,
     zoom: f32,
+    reader: bool,
 }
 
-pub fn layout(doc: &Doc, ctrls: &[Control], imgs: &[ImgInfo], f: &mut Fonts, width: i32, zoom: f32) -> Layout {
-    let pad = 8;
+/// Latar dan lebar kolom teks mode baca.
+const READER_BG: u32 = 0xfffdf5;
+const READER_COLS: i32 = 660;
+
+pub fn layout(doc: &Doc, ctrls: &[Control], imgs: &[ImgInfo], f: &mut Fonts, width: i32, zoom: f32, reader: bool) -> Layout {
+    // Mode baca: hanya isi utama, dalam satu kolom di tengah.
+    let pad = if reader { ((width - READER_COLS) / 2).max(12) } else { 8 };
     let mut l = L {
         doc,
         ctrls,
@@ -102,9 +108,25 @@ pub fn layout(doc: &Doc, ctrls: &[Control], imgs: &[ImgInfo], f: &mut Fonts, wid
         link: NONE,
         marker: None,
         zoom,
+        reader,
     };
+    if reader && doc.body != NONE {
+        l.out.page_bg = READER_BG;
+        let root = doc.main_content();
+        if doc.title.len() > 1 {
+            let mut st = doc.styles[root as usize].clone();
+            st.size = 22.0;
+            st.bold = true;
+            st.color = 0x1f5a2a;
+            st.ws = Ws::Normal;
+            l.text(&doc.title, &st);
+            l.flush(false);
+            l.out.items.push(Item::Rect { x: pad, y: l.y + 4, w: width - 2 * pad, h: 1, color: 0x73866b });
+            l.y += 14;
+        }
+        l.node(root, None);
+    } else if doc.body != NONE {
     // Warna latar halaman dari <body> atau <html>.
-    if doc.body != NONE {
         let mut b = doc.body;
         loop {
             if let Some(bg) = doc.styles[b as usize].bg {
@@ -128,6 +150,17 @@ pub fn layout(doc: &Doc, ctrls: &[Control], imgs: &[ImgInfo], f: &mut Fonts, wid
 impl<'a> L<'a> {
     fn st(&self, n: u32) -> &'a Style {
         &self.doc.styles[n as usize]
+    }
+
+    /// Warna teks; mode baca memakai warna seragam agar kontras di latar kertas.
+    fn ink(&self, s: &Style) -> u32 {
+        if !self.reader {
+            s.color
+        } else if s.color == crate::dom::LINK {
+            s.color
+        } else {
+            0x1c1c1c
+        }
     }
 
     fn metrics(&mut self, s: &Style) -> (i32, i32, i32, u16, Face) {
@@ -182,7 +215,7 @@ impl<'a> L<'a> {
                 text: m,
                 size,
                 face,
-                color: s.color,
+                color: self.ink(&s),
                 deco: 0,
                 link: NONE,
             });
@@ -254,6 +287,7 @@ impl<'a> L<'a> {
     fn text(&mut self, t: &str, s: &Style) {
         let (asc, desc, lh, size, face) = self.metrics(s);
         let sw = self.f.char_w(' ', size, face);
+        let color = self.ink(s);
         let mk = |text: String, w: i32| Frag {
             x: 0,
             w,
@@ -262,7 +296,7 @@ impl<'a> L<'a> {
             desc,
             lh,
             link: NONE,
-            kind: FragKind::Text { text, size, face, color: s.color, deco: s.deco },
+            kind: FragKind::Text { text, size, face, color, deco: s.deco },
         };
         if s.ws == Ws::Pre {
             for (i, ln) in t.split('\n').enumerate() {
@@ -375,6 +409,9 @@ impl<'a> L<'a> {
         if s.display == Display::None {
             return;
         }
+        if self.reader && self.clutter(n) {
+            return;
+        }
         let tag = match &self.doc.nodes[n as usize].kind {
             Kind::Text(t) => {
                 let t = t.as_str();
@@ -475,7 +512,7 @@ impl<'a> L<'a> {
                     ms.deco = 0;
                     self.marker = Some((m, ms));
                 }
-                let bg_idx = s.bg.filter(|&c| c != self.out.page_bg).map(|c| {
+                let bg_idx = s.bg.filter(|&c| c != self.out.page_bg && !self.reader).map(|c| {
                     self.flush(false);
                     self.y += self.margin;
                     self.margin = 0;
@@ -498,6 +535,12 @@ impl<'a> L<'a> {
             }
         }
         self.link = old_link;
+    }
+
+    /// Bagian yang dibuang di mode baca: navigasi, bilah samping, formulir, dan sejenisnya.
+    fn clutter(&self, n: u32) -> bool {
+        matches!(self.doc.tag(n), "nav" | "aside" | "footer" | "form" | "menu" | "button" | "select" | "input" | "textarea")
+            || matches!(self.doc.attr(n, "role"), Some("navigation" | "banner" | "complementary" | "contentinfo" | "search"))
     }
 
     fn list_depth(&self, mut n: u32) -> usize {
@@ -640,7 +683,7 @@ impl<'a> L<'a> {
                     break;
                 }
                 let cw: i32 = widths[col..(col + span).min(ncols)].iter().sum();
-                if let Some(bg) = self.st(cell).bg.or_else(|| self.st(self.doc.nodes[cell as usize].parent).bg) {
+                if let Some(bg) = self.st(cell).bg.or_else(|| self.st(self.doc.nodes[cell as usize].parent).bg).filter(|_| !self.reader) {
                     self.out.items.push(Item::Rect { x, y: y_row, w: cw, h: 0, color: bg });
                     cell_bgs.push(self.out.items.len() - 1);
                 }

@@ -19,15 +19,19 @@ pub fn page(path: &str, query: &str, cfg: &Config, msg: Option<&str>) -> String 
         "bookmarks" => bookmarks(query),
         "history" => history(query),
         "help" => help(),
+        "downloads" => downloads(query),
+        "tentang" => about(),
         "blank" => String::new(),
         _ => format!("<h1>Halaman tidak dikenal</h1><p>about:{}</p>", e(path)),
     };
     let title = match path {
         "start" | "home" => "Beranda",
         "settings" => "Pengaturan",
-        "bookmarks" => "Markah",
+        "bookmarks" => "Favorit",
         "history" => "Riwayat",
         "help" => "Bantuan",
+        "downloads" => "Unduhan",
+        "tentang" => "Tentang",
         "blank" => "",
         _ => "about",
     };
@@ -60,13 +64,13 @@ fn start(cfg: &Config) -> String {
     s += "<form action=\"about:search\" method=get><p><input name=q size=40 placeholder=\"Cari di web\"> <input type=submit value=Cari></p></form>";
     let bm = config::read_list("bookmarks");
     if !bm.is_empty() {
-        s += "<h3>Markah</h3><ul>";
+        s += "<h3>Favorit</h3><ul>";
         for (u, t) in bm.iter().rev().take(30) {
             s += &format!("<li><a href=\"{}\">{}</a>", e(u), e(if t.is_empty() { u } else { t }));
         }
         s += "</ul>";
     }
-    s += "<p class=kecil><a href=\"about:settings\">Pengaturan</a> · <a href=\"about:bookmarks\">Markah</a> · \
+    s += "<p class=kecil><a href=\"about:settings\">Pengaturan</a> · <a href=\"about:bookmarks\">Favorit</a> · \
           <a href=\"about:history\">Riwayat</a> · <a href=\"about:help\">Bantuan dan pintasan</a></p>";
     s
 }
@@ -144,9 +148,9 @@ fn bookmarks(query: &str) -> String {
             config::write_list("bookmarks", &bm);
         }
     }
-    let mut s = String::from("<h1>Markah</h1><p class=kecil>Ctrl+D menandai halaman yang sedang dibuka.</p>");
+    let mut s = String::from("<h1>Favorit</h1><p class=kecil>Ctrl+D menambahkan halaman yang sedang dibuka.</p>");
     if bm.is_empty() {
-        s += "<p>Belum ada markah.</p>";
+        s += "<p>Belum ada favorit.</p>";
     }
     s += "<table>";
     for (u, t) in bm.iter().rev() {
@@ -174,21 +178,49 @@ fn history(query: &str) -> String {
     s + "</ul>"
 }
 
+fn downloads(query: &str) -> String {
+    if query == "bersihkan=1" {
+        config::write_list("downloads", &[]);
+    }
+    let d = config::read_list("downloads");
+    let mut s = String::from("<h1>Unduhan</h1><p><a href=\"about:downloads?bersihkan=1\">Bersihkan daftar</a> (berkasnya tidak dihapus)</p>");
+    if d.is_empty() {
+        return s + "<p>Belum ada unduhan.</p>";
+    }
+    s += "<table border=1><tr><th>Berkas</th><th>Sumber</th></tr>";
+    for (path, url) in d.iter().rev() {
+        s += &format!("<tr><td>{}</td><td><a href=\"{}\">{}</a></td></tr>", e(path), e(url), e(url));
+    }
+    s + "</table>"
+}
+
+fn about() -> String {
+    format!(
+        "<h1>Ruztpi Browser</h1><p>Versi {}</p><p>Peramban ringan untuk Raspberry Pi 1, ditulis dalam Rust. \
+         Tidak menjalankan JavaScript di perangkat.</p>",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 fn help() -> String {
     "<h1>Bantuan</h1>
 <h3>Pintasan keyboard</h3>
 <table border=1>
 <tr><th>Tombol</th><th>Aksi</th></tr>
-<tr><td>Ctrl+L, F6</td><td>Ke bilah alamat (ketik alamat atau kata kunci pencarian)</td></tr>
-<tr><td>Alt+Kiri, Backspace / Alt+Kanan</td><td>Mundur / maju</td></tr>
-<tr><td>F5, Ctrl+R / Esc</td><td>Muat ulang / hentikan</td></tr>
+<tr><td>Alt+B, S, T, F, A, N / F10</td><td>Buka menu Berkas, Sunting, Tampilan, Favorit, Alat, Bantuan</td></tr>
+<tr><td>Ctrl+L, F6</td><td>Ke bilah alamat (alamat atau kata kunci pencarian)</td></tr>
+<tr><td>Alt+Kiri, Backspace / Alt+Kanan / Alt+Home</td><td>Kembali / maju / beranda</td></tr>
+<tr><td>F5, Ctrl+R / Esc</td><td>Segarkan / berhenti</td></tr>
 <tr><td>Ctrl+T / Ctrl+W</td><td>Tab baru / tutup tab</td></tr>
 <tr><td>Ctrl+Tab, Ctrl+PgDn / Ctrl+Shift+Tab, Ctrl+PgUp, Alt+1..9</td><td>Pindah tab</td></tr>
+<tr><td>Klik kanan</td><td>Menu tautan, gambar, dan halaman</td></tr>
 <tr><td>Klik tengah pada tautan</td><td>Buka di tab baru</td></tr>
 <tr><td>Spasi, PgDn / Shift+Spasi, PgUp, panah, Home, End</td><td>Gulir</td></tr>
 <tr><td>Ctrl+F, F3</td><td>Cari di halaman, cari berikutnya</td></tr>
+<tr><td>F9</td><td>Mode baca</td></tr>
 <tr><td>Tab / Shift+Tab</td><td>Pindah antar-isian formulir</td></tr>
-<tr><td>Ctrl+D / Ctrl+B / Ctrl+H</td><td>Markahi halaman / daftar markah / riwayat</td></tr>
+<tr><td>Ctrl+D / Ctrl+I / Ctrl+H</td><td>Tambah Favorit / panel Favorit / panel Riwayat</td></tr>
+<tr><td>Ctrl+B / Ctrl+U</td><td>Atur Favorit / daftar unduhan</td></tr>
 <tr><td>Ctrl+J</td><td>Muat ulang lewat Browser Rendering (butuh server proxy)</td></tr>
 <tr><td>Ctrl+= / Ctrl+- / Ctrl+0</td><td>Perbesar / perkecil / ukuran huruf bawaan</td></tr>
 <tr><td>Ctrl+, / F1</td><td>Pengaturan / bantuan ini</td></tr>

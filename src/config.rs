@@ -135,3 +135,12 @@ pub fn add_history(url: &str, title: &str) {
     }
     write_list("history", &h);
 }
+
+pub fn add_download(path: &str, url: &str) {
+    let mut d = read_list("downloads");
+    d.push((path.to_string(), url.to_string()));
+    if d.len() > 100 {
+        d.drain(..d.len() - 100);
+    }
+    write_list("downloads", &d);
+}

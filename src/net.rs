@@ -26,6 +26,8 @@ pub enum Via {
 pub enum ReqKind {
     Page { post: Option<(Vec<u8>, String)>, render: bool, force_direct: bool },
     Image { idx: u32, max_w: u32, attr_w: Option<u32>, attr_h: Option<u32> },
+    /// Simpan berkas ke folder unduhan, atau ke folder sementara untuk dibuka di penampil gambar.
+    Save { view: bool },
 }
 
 pub struct Req {
@@ -50,6 +52,8 @@ pub enum Payload {
     Page(Box<PageData>),
     Image(u32, Result<Image, String>),
     Failed(String),
+    /// (lokasi berkas, buka di penampil gambar)
+    Saved(Result<String, String>, bool),
 }
 
 pub struct Resp {
@@ -389,6 +393,7 @@ fn handle(req: &Req) -> Payload {
             let r = load_image(req, *max_w, *attr_w, *attr_h);
             Payload::Image(*idx, r)
         }
+        ReqKind::Save { view } => Payload::Saved(save(req, *view), *view),
     }
 }
 
@@ -464,13 +469,37 @@ pub fn decode_text(b: &[u8], ctype: &str) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-fn download(f: &mut Fetched) -> Result<String, String> {
+fn save(req: &Req, view: bool) -> Result<String, String> {
+    let mut f = fetch(req, &req.url, None, view, false, false)?;
+    if !(200..300).contains(&f.status) {
+        return Err(format!("HTTP {}", f.status));
+    }
+    if view {
+        let dir = std::env::temp_dir().join(format!("rbrowse-{}", std::process::id()));
+        write_body(&mut f, &dir)
+    } else {
+        download(&mut f)
+    }
+}
+
+fn download_dir() -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let dir = std::env::var("XDG_DOWNLOAD_DIR").ok().map(std::path::PathBuf::from).unwrap_or_else(|| {
+    std::env::var("XDG_DOWNLOAD_DIR").ok().map(std::path::PathBuf::from).unwrap_or_else(|| {
         let u = std::path::Path::new(&home).join("Unduhan");
         if u.is_dir() { u } else { std::path::Path::new(&home).join("Downloads") }
-    });
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Tidak bisa membuat folder unduhan: {e}"))?;
+    })
+}
+
+/// Simpan unduhan dan catat di daftar unduhan.
+fn download(f: &mut Fetched) -> Result<String, String> {
+    let url = f.url.to_string();
+    let path = write_body(f, &download_dir())?;
+    crate::config::add_download(&path, &url);
+    Ok(path)
+}
+
+fn write_body(f: &mut Fetched, dir: &std::path::Path) -> Result<String, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Tidak bisa membuat folder unduhan: {e}"))?;
     let mut name = f
         .disposition
         .split(';')

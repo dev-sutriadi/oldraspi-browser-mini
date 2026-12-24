@@ -96,6 +96,42 @@ pub struct Doc {
 }
 
 impl Doc {
+    /// Elemen yang paling mungkin berisi artikel: <article>/<main> bila cukup berisi, selain itu
+    /// induk dari paragraf terbanyak. Jatuh ke <body>.
+    pub fn main_content(&self) -> u32 {
+        let n = self.nodes.len();
+        let mut score = vec![0u32; n];
+        let mut total = vec![0u32; n];
+        // Anak selalu berindeks lebih besar daripada induk, jadi cukup satu lintasan mundur.
+        for i in (0..n).rev() {
+            if let Kind::Text(t) = &self.nodes[i].kind {
+                total[i] += t.trim().len() as u32;
+            }
+            let p = self.nodes[i].parent;
+            if p == NONE {
+                continue;
+            }
+            total[p as usize] += total[i];
+            if matches!(self.tag(i as u32), "p" | "pre" | "blockquote") && total[i] > 40 {
+                score[p as usize] += total[i];
+                let g = self.nodes[p as usize].parent;
+                if g != NONE {
+                    score[g as usize] += total[i] / 2;
+                }
+            }
+        }
+        let best = (0..n).max_by_key(|&i| score[i]).filter(|&i| score[i] > 0);
+        let semantic = (0..n)
+            .filter(|&i| matches!(self.tag(i as u32), "article" | "main") || self.attr(i as u32, "role") == Some("main"))
+            .max_by_key(|&i| total[i]);
+        match (semantic, best) {
+            (Some(a), Some(b)) if total[a] * 2 >= total[b] => a as u32,
+            (_, Some(b)) => b as u32,
+            (Some(a), None) if total[a] > 0 => a as u32,
+            _ => self.body,
+        }
+    }
+
     pub fn tag(&self, n: u32) -> &str {
         match &self.nodes[n as usize].kind {
             Kind::Elem { tag, .. } => tag,
@@ -793,6 +829,15 @@ mod tests {
         assert_eq!(d.images[0].url.as_str(), "https://contoh.id/g.jpg");
         let hidden = (0..d.nodes.len() as u32).find(|&n| d.attr(n, "class") == Some("x")).unwrap();
         assert_eq!(d.styles[hidden as usize].display, Display::None);
+    }
+
+    #[test]
+    fn isi_utama() {
+        let u = Url::parse("https://contoh.id/").unwrap();
+        let p = "kalimat panjang yang cukup untuk dihitung sebagai paragraf isi artikel. ".repeat(3);
+        let html = format!("<body><div id=menu><a href=a>satu</a></div><div id=isi><p>{p}</p><p>{p}</p></div></body>");
+        let d = build(&html, &u, &BuildOpts { width: 640, css: true, font_size: 16 }, |_| None);
+        assert_eq!(d.attr(d.main_content(), "id"), Some("isi"));
     }
 
     #[test]

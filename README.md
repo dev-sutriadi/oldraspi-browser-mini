@@ -5,7 +5,14 @@ font DejaVu dibaca saat jalan (ab_glyph), TLS lewat rustls + ring. Satu biner st
 Tidak menjalankan JavaScript di Pi; untuk situs berat ada **proxy Cloudflare Worker** opsional yang Anda pasang sendiri
 di akun Cloudflare gratis.
 
+Tampilannya mengikuti peramban klasik (ala Internet Explorer lama) dengan palet Ruztpi: bilah menu, bilah alat
+berikon, bilah alamat, dan bilah status.
+
 Fitur:
+- Menu Berkas, Sunting, Tampilan, Favorit, Alat, Bantuan; menu klik kanan untuk tautan, gambar, dan halaman
+- Panel Favorit dan Riwayat di samping halaman, daftar unduhan, simpan tautan atau gambar
+- **Mode baca** (F9): hanya isi artikel, tanpa menu dan kolom samping, dengan latar terang
+- **Lihat di Picture Viewer**: klik kanan pada gambar membukanya di `rpv` (atau `oldraspi-picture-viewer`) bila terpasang
 - HTML5 lengkap lewat html5ever (parser yang sama dengan Servo), isi `<noscript>` ditampilkan
 - CSS dasar dari `<style>`, `<link rel=stylesheet>` (maks. 6 berkas, 800 KB) dan atribut `style`: tag, `.kelas`, `#id`,
   `[atribut]`, keturunan, anak `>`, `:not()`, `@media` lebar layar; properti `display`, `visibility`, `color`,
@@ -18,19 +25,19 @@ Fitur:
 - Formulir: teks, sandi, area teks, kotak centang, radio, pilihan (`<select>` dengan daftar gulir), tombol;
   kirim GET dan POST
 - Tab, bilah alamat (alamat atau kata kunci pencarian), mundur/maju dengan posisi gulir, muat ulang/hentikan,
-  cari di halaman, perbesar/perkecil, markah, riwayat, unduhan berkas ke `~/Unduhan` atau `~/Downloads`
+  cari di halaman, perbesar/perkecil, Favorit, riwayat, unduhan berkas ke `~/Unduhan` atau `~/Downloads`
 - Kue (cookie) di memori, salin/tempel alamat lewat papan klip X11
 - Layar 16 bpp (bawaan Pi 1), 24, dan 32 bpp; hanya baris layar yang berubah yang dikirim ke server X
 
 ## Mode langsung dan mode proxy
 
-Di **Pengaturan** (menu ≡ atau Ctrl+,) ada isian **Alamat server** dan **Kunci akses**. Bawaannya **kosong**.
+Di **Pengaturan** (menu Alat atau Ctrl+,) ada isian **Alamat server** dan **Kunci akses**. Bawaannya **kosong**.
 
 | Alamat server | Yang terjadi |
 |---|---|
 | Kosong (bawaan) | **Mode langsung.** rbrowse mengambil halaman sendiri dari internet (HTTPS di Pi), memakai CSS dasar, gambar, dan formulir, tanpa JavaScript. Bilah status menulis `Langsung`. Bila halaman tampak butuh JavaScript (isinya hampir kosong atau ada pesan "enable JavaScript"), muncul bilah kuning yang menjelaskan hal itu dan membuka Pengaturan bila diklik. Beranda `about:start` juga menjelaskan mode ini dan cara mengisi alamat server. Tombol JS (Ctrl+J) membuka Pengaturan. |
 | Diisi | **Mode proxy.** Setiap halaman, CSS, dan gambar diambil oleh Worker Anda: skrip, iframe, SVG, dan elemen berat dibuang, gambar lazy-load diperbaiki, gambar diperkecil bila Cloudflare Images diaktifkan. Bilah status menulis `Proxy`. Ctrl+J atau klik bilah kuning memuat ulang lewat **Browser Run** (JavaScript dijalankan di Cloudflare), status `Proxy+JS`. |
-| Diisi tetapi Worker mati/kunci salah | Halaman galat menjelaskan sebabnya dengan tautan **Buka langsung tanpa proxy** dan **Pengaturan proxy**. Menu ≡ juga punya "Buka langsung tanpa proxy". |
+| Diisi tetapi Worker mati/kunci salah | Halaman galat menjelaskan sebabnya dengan tautan **Buka langsung tanpa proxy** dan **Pengaturan proxy**. Menu Alat juga punya "Buka langsung tanpa proxy". |
 
 Situs yang cocok di mode langsung: Wikipedia, situs berita, forum, dokumentasi, PyPI, mesin pencari versi ringan
 (bawaan: DuckDuckGo Lite). Situs aplikasi (mis. crates.io, sebagian toko daring dan media sosial) kosong tanpa
@@ -54,7 +61,7 @@ Menu IceWM (`~/.icewm/menu`): `prog "Peramban (rbrowse)" web-browser rbrowse`
 
 Variabel lingkungan: `RBROWSE_GEOMETRY=800x600` (ukuran jendela awal), `RBROWSE_FONT_DIR` (folder font DejaVu),
 `SSL_CERT_FILE` (daftar CA PEM pengganti daftar Mozilla bawaan, mis. untuk proxy kantor), `RBROWSE_TIMING=1`.
-Pengaturan, markah, dan riwayat ada di `~/.config/rbrowse/` (berkas `config` berizin 600 karena memuat kunci akses).
+Pengaturan, Favorit, riwayat, dan daftar unduhan ada di `~/.config/rbrowse/` (berkas `config` berizin 600 karena memuat kunci akses).
 
 ## Memasang proxy di Cloudflare (gratis)
 
@@ -116,19 +123,22 @@ Keamanan Worker:
 
 | Tombol | Aksi |
 |---|---|
+| Alt+B, S, T, F, A, N / F10 | Buka menu Berkas, Sunting, Tampilan, Favorit, Alat, Bantuan |
 | Ctrl+L, F6 | Bilah alamat (Enter: buka; teks tanpa titik atau berspasi = pencarian) |
-| Alt+Kiri, Backspace / Alt+Kanan | Mundur / maju |
-| F5, Ctrl+R / Esc | Muat ulang / hentikan |
+| Alt+Kiri, Backspace / Alt+Kanan / Alt+Home | Kembali / maju / beranda |
+| F5, Ctrl+R / Esc | Segarkan / berhenti |
 | Ctrl+T / Ctrl+W, klik tengah pada tab | Tab baru / tutup tab |
-| Ctrl+Tab, Ctrl+PgDn / Ctrl+Shift+Tab, Ctrl+PgUp, Alt+1..9 | Pindah tab |
-| Klik tengah pada tautan | Buka di tab baru |
+| Ctrl+Tab, Ctrl+PgDn / Ctrl+Shift+Tab, Ctrl+PgUp, Alt+1..9 | Pindah tab (bilah tab muncul bila tab lebih dari satu) |
+| Klik kanan / klik tengah pada tautan | Menu konteks / buka di tab baru |
 | Spasi, PgDn / Shift+Spasi, PgUp, panah, Home, End, roda tetikus | Gulir |
 | Tab / Shift+Tab, Enter | Pindah antar-isian formulir, kirim |
 | Ctrl+F, F3 | Cari di halaman |
-| Ctrl+D / Ctrl+B / Ctrl+H | Markahi / markah / riwayat |
+| F9 | Mode baca |
+| Ctrl+D / Ctrl+I / Ctrl+H | Tambah ke Favorit / panel Favorit / panel Riwayat |
+| Ctrl+B / Ctrl+U | Atur Favorit / daftar unduhan |
 | Ctrl+J | Muat ulang lewat Browser Run (butuh proxy) |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Perbesar / perkecil / normal |
-| Ctrl+, / F1 / F10 | Pengaturan / bantuan / menu |
+| Ctrl+, / F1 | Pengaturan / bantuan |
 | Ctrl+V, klik tengah di isian | Tempel CLIPBOARD / PRIMARY |
 | Ctrl+Q | Keluar |
 
@@ -144,6 +154,9 @@ langsung keluar) 8,8 MB. RSS QEMU memuat cache terjemahan TCG, jadi angka ini ba
 | Halaman uji lokal (CSS, tabel, formulir, gambar) | 21,9 MB |
 | pypi.org/project/requests (±330 KB HTML + CSS), langsung dengan TLS di Pi | 40,8 MB |
 | Halaman yang sama lewat Worker (diuji dengan `wrangler dev` lokal) | 37,2 MB |
+
+Versi 0.3.0 (diukur 24 Desember 2026, cara yang sama): biner 2,9 MB; halaman artikel uji dengan panel Favorit,
+mode baca, dan menu terbuka 26 MB RSS (termasuk QEMU).
 
 TLS rustls + ring berjalan di emulator ARM1176 (jabat tangan dan unduhan HTTPS ke GitHub dan PyPI). Biner memang
 berisi instruksi NEON/ARMv7 milik ring (SHA, AES) dan musl (`dmb`), tetapi keduanya hanya dipanggil setelah
