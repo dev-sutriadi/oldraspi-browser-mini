@@ -49,6 +49,7 @@ pub enum Cmd {
     OrganizeFavorites,
     ShowHistory,
     Render,
+    ToggleJs,
     Direct,
     Settings,
     Help,

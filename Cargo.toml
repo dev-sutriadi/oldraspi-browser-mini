@@ -1,9 +1,10 @@
 [package]
 name = "rbrowse"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "Peramban ringan untuk Raspberry Pi 1 (X11, render CPU, tanpa JavaScript), dengan proxy Cloudflare Worker opsional"
+description = "Peramban ringan untuk Raspberry Pi 1 (X11, render CPU, JavaScript ringan opsional), dengan proxy Cloudflare Worker opsional"
 license = "MIT"
+build = "build.rs"
 
 [dependencies]
 ab_glyph = { version = "0.2.33", default-features = false, features = ["std"] }
@@ -17,6 +18,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 url = "2.5.9"
 x11rb = { version = "0.13", default-features = false }
+
+[build-dependencies]
+cc = "1"
 
 [profile.release]
 opt-level = "s"

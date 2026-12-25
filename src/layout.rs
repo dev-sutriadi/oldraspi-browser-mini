@@ -36,6 +36,8 @@ pub struct Layout {
     pub items: Vec<Item>,
     pub boxes: Vec<HitBox>,
     pub links: Vec<String>,
+    /// Node dokumen untuk tiap tautan (untuk peristiwa klik JavaScript).
+    pub link_nodes: Vec<u32>,
     pub anchors: HashMap<String, i32>,
     pub height: i32,
     pub page_bg: u32,
@@ -463,15 +465,20 @@ impl<'a> L<'a> {
             _ => {}
         }
         let old_link = self.link;
+        let mut linked = false;
         if tag == "a" {
             if let Some(h) = self.doc.attr(n, "href") {
                 let h = h.trim();
                 if !h.is_empty() && !h.to_ascii_lowercase().starts_with("javascript:") {
                     let url = self.doc.base.join(h).map(|u| u.to_string()).unwrap_or_else(|_| h.to_string());
-                    self.out.links.push(url);
-                    self.link = self.out.links.len() as u32 - 1;
+                    self.push_link(url, n);
+                    linked = true;
                 }
             }
+        }
+        if !linked && self.doc.is_clickable(n) {
+            // Bukan tautan, tetapi ada skrip yang menunggu kliknya.
+            self.push_link(String::new(), n);
         }
         match s.display {
             Display::Inline | Display::InlineBlock | Display::None => {
@@ -535,6 +542,12 @@ impl<'a> L<'a> {
             }
         }
         self.link = old_link;
+    }
+
+    fn push_link(&mut self, url: String, n: u32) {
+        self.out.links.push(url);
+        self.out.link_nodes.push(n);
+        self.link = self.out.links.len() as u32 - 1;
     }
 
     /// Bagian yang dibuang di mode baca: navigasi, bilah samping, formulir, dan sejenisnya.

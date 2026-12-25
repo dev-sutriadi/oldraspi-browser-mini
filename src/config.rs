@@ -1,6 +1,7 @@
 //! Pengaturan, markah, dan riwayat di ~/.config/rbrowse/.
 
 use std::path::PathBuf;
+use url::Url;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -10,6 +11,8 @@ pub struct Config {
     pub key: String,
     /// Pakai Browser Rendering (JavaScript dijalankan di Cloudflare) untuk semua halaman.
     pub render: bool,
+    /// Jalankan JavaScript ringan di semua situs (bawaan mati; bisa dibalik per situs).
+    pub js: bool,
     pub images: bool,
     pub css: bool,
     pub max_images: u32,
@@ -28,6 +31,7 @@ impl Default for Config {
             proxy: String::new(),
             key: String::new(),
             render: false,
+            js: false,
             images: true,
             css: true,
             max_images: 40,
@@ -62,6 +66,7 @@ impl Config {
                 "proxy" => c.proxy = v,
                 "key" => c.key = v,
                 "render" => c.render = yes(&v),
+                "js" => c.js = yes(&v),
                 "images" => c.images = yes(&v),
                 "css" => c.css = yes(&v),
                 "max_images" => c.max_images = v.parse().unwrap_or(40).min(500),
@@ -80,8 +85,8 @@ impl Config {
         std::fs::create_dir_all(&d)?;
         let b = |v: bool| if v { "1" } else { "0" };
         let s = format!(
-            "# Pengaturan rbrowse. proxy kosong = mode langsung (tanpa server).\nproxy={}\nkey={}\nrender={}\nimages={}\ncss={}\nmax_images={}\nfont_size={}\nhome={}\nsearch={}\nuser_agent={}\n",
-            self.proxy, self.key, b(self.render), b(self.images), b(self.css), self.max_images, self.font_size, self.home, self.search, self.user_agent
+            "# Pengaturan rbrowse. proxy kosong = mode langsung (tanpa server).\nproxy={}\nkey={}\nrender={}\njs={}\nimages={}\ncss={}\nmax_images={}\nfont_size={}\nhome={}\nsearch={}\nuser_agent={}\n",
+            self.proxy, self.key, b(self.render), b(self.js), b(self.images), b(self.css), self.max_images, self.font_size, self.home, self.search, self.user_agent
         );
         let p = d.join("config");
         let tmp = d.join("config.tmp");
@@ -95,6 +100,25 @@ impl Config {
         std::fs::rename(tmp, p)
     }
 
+    /// Apakah JavaScript ringan jalan untuk alamat ini: pilihan per situs, kalau tidak ada ikut pengaturan umum.
+    pub fn js_on(&self, url: &Url) -> bool {
+        if !matches!(url.scheme(), "http" | "https" | "file") {
+            return false;
+        }
+        let site = site(url);
+        read_list("js-sites").into_iter().find(|s| s.0 == site).map(|s| s.1 == "1").unwrap_or(self.js)
+    }
+
+    pub fn set_js(&self, url: &Url, on: bool) {
+        let site = site(url);
+        let mut l = read_list("js-sites");
+        l.retain(|s| s.0 != site);
+        if on != self.js {
+            l.push((site, if on { "1" } else { "0" }.into()));
+        }
+        write_list("js-sites", &l);
+    }
+
     /// Alamat proxy yang sudah dirapikan, atau None bila kosong.
     pub fn proxy_base(&self) -> Option<String> {
         let p = self.proxy.trim().trim_end_matches('/');
@@ -102,6 +126,14 @@ impl Config {
             return None;
         }
         Some(if p.starts_with("http://") || p.starts_with("https://") { p.to_string() } else { format!("https://{p}") })
+    }
+}
+
+/// Nama situs untuk pilihan JavaScript: host tanpa `www.`, atau "file".
+pub fn site(url: &Url) -> String {
+    match url.host_str() {
+        Some(h) => h.strip_prefix("www.").unwrap_or(h).to_ascii_lowercase(),
+        None => "file".into(),
     }
 }
 

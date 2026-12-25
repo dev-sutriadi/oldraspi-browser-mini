@@ -1,4 +1,4 @@
-//! rbrowse: peramban ringan untuk Raspberry Pi 1. X11 murni (x11rb), render CPU, tanpa JavaScript.
+//! rbrowse: peramban ringan untuk Raspberry Pi 1. X11 murni (x11rb), render CPU, JavaScript ringan opsional.
 //! Bisa memakai Cloudflare Worker sebagai proxy perampingan (alamat diisi di Pengaturan; kosong = mode langsung).
 
 mod chrome;
@@ -7,10 +7,12 @@ mod css;
 mod dom;
 mod font;
 mod gfx;
+mod js;
 mod layout;
 mod net;
 mod pages;
 mod ruztpi;
+mod tree;
 
 use config::Config;
 use dom::{Control, CtrlKind, Doc, NONE};
@@ -71,12 +73,14 @@ struct Page {
     img_bytes: usize,
     info: Option<(String, InfoAction)>,
     find_hit: Option<usize>,
+    /// JavaScript ringan, bila jalan di halaman ini.
+    js: Option<js::Session>,
 }
 
 #[derive(Clone, PartialEq)]
 enum InfoAction {
-    Settings,
     Render,
+    EnableJs,
     Go(String),
     None,
 }
@@ -94,6 +98,8 @@ struct Tab {
     push_on_load: bool,
     restore_scroll: Option<i32>,
     reading: bool,
+    /// Pengalihan berturut-turut oleh skrip tanpa tindakan pengguna.
+    js_navs: u8,
 }
 
 #[derive(Default)]
@@ -179,6 +185,7 @@ struct App {
     cfg: Arc<Config>,
     net: Net,
     rx: Receiver<Resp>,
+    tx: std::sync::mpsc::Sender<Resp>,
     next_id: u64,
     addr: Edit,
     find: Edit,
@@ -254,6 +261,7 @@ impl App {
             push_on_load: true,
             restore_scroll: None,
             reading: false,
+            js_navs: 0,
         };
         self.tabs.insert(self.cur + 1.min(self.tabs.len()), t);
         let idx = if self.tabs.len() == 1 { 0 } else { self.cur + 1 };
@@ -377,7 +385,8 @@ impl App {
                 Err(e) => format!("<h1>Tidak bisa membuka berkas</h1><p>{}: {e}</p>", net::html_escape(&path)),
             };
             let doc = self.build_local(&html, &url);
-            self.install_page(doc, url, Via::Direct, 200, None);
+            let js = (cfg.js_on(&url) && net::has_script(&html)).then(|| js::Boot { html, css: Default::default(), width });
+            self.install_page(doc, url, Via::Direct, 200, js);
             return;
         }
         if !matches!(url.scheme(), "http" | "https") {
@@ -448,7 +457,7 @@ impl App {
         self.install_page(doc, clean, Via::Direct, 200, None);
     }
 
-    fn install_page(&mut self, mut doc: Doc, url: Url, via: Via, status: u16, note: Option<String>) {
+    fn install_page(&mut self, mut doc: Doc, url: Url, via: Via, status: u16, boot: Option<js::Boot>) {
         let cfg = self.cfg.clone();
         let width = self.page_w();
         let ctrls = std::mem::take(&mut doc.controls);
@@ -460,22 +469,19 @@ impl App {
             .map(|(i, r)| {
                 let show = cfg.images && i < cfg.max_images as usize;
                 let size = match (r.w, r.h) {
-                    (Some(w), Some(h)) if w > 0 => {
-                        let (w2, h2) = if w > max_w { (max_w, (h as u64 * max_w as u64 / w as u64) as u32) } else { (w, h) };
-                        Some((w2, h2.max(1)))
-                    }
+                    (Some(w), Some(h)) if w > 0 => Some(fit(w, h, max_w)),
                     _ => None,
                 };
                 ImgSlot { info: ImgInfo { size, show }, data: None }
             })
             .collect();
         let mut info = None;
-        if doc.js_needed {
+        if doc.js_needed && boot.is_none() {
             info = Some(match (cfg.proxy_base().is_some(), via) {
-                (false, _) => (
-                    "Halaman ini sepertinya butuh JavaScript. Server proxy belum diisi, jadi tampil apa adanya. Klik untuk membuka Pengaturan.".into(),
-                    InfoAction::Settings,
-                ),
+                _ if via != Via::ProxyRender && !cfg.js_on(&url) => {
+                    ("Halaman ini sepertinya butuh JavaScript. Klik di sini untuk menyalakan JavaScript ringan di situs ini.".into(), InfoAction::EnableJs)
+                }
+                (false, _) => ("Halaman ini sepertinya butuh JavaScript yang tidak didukung rbrowse.".into(), InfoAction::None),
                 (true, Via::ProxyRender) => ("Halaman ini dimuat lewat Browser Rendering, tetapi isinya tetap sedikit.".into(), InfoAction::None),
                 (true, _) => ("Halaman ini sepertinya butuh JavaScript. Klik di sini (atau Ctrl+J) untuk memuat lewat Browser Rendering.".into(), InfoAction::Render),
             });
@@ -490,7 +496,6 @@ impl App {
         }
         let title = if doc.title.is_empty() { url.host_str().unwrap_or(url.as_str()).to_string() } else { doc.title.clone() };
         let t = &mut self.tabs[self.cur];
-        let _ = note;
         t.title = title.clone();
         t.loading = None;
         t.pending = 0;
@@ -527,10 +532,15 @@ impl App {
             img_bytes: 0,
             info,
             find_hit: None,
+            js: None,
         });
         let tid = t.id;
         let gen = t.gen.load(Ordering::Relaxed);
         let gen_arc = t.gen.clone();
+        if let Some(boot) = boot {
+            let ctx = js::Ctx { tab: tid, gen, cur_gen: gen_arc.clone(), cfg: cfg.clone(), url: url.clone(), out: self.tx.clone() };
+            t.page.as_mut().unwrap().js = js::spawn(boot, ctx);
+        }
         config::add_history(url.as_str(), &title);
         // Minta gambar.
         let page = t.page.as_ref().unwrap();
@@ -579,12 +589,13 @@ impl App {
         }
         match r.payload {
             Payload::Saved(..) => {}
+            Payload::Js(o) => self.on_js(ti, o),
             Payload::Page(p) => {
                 let saved = self.cur;
                 self.cur = ti;
                 let p = *p;
                 let status = p.status;
-                self.install_page(p.doc, p.url, p.via, status, p.note);
+                self.install_page(p.doc, p.url, p.via, status, p.js.map(|b| *b));
                 if let Some(pg) = self.tabs[ti].page.as_mut() {
                     if status >= 400 && pg.info.is_none() {
                         pg.info = Some((format!("Server menjawab HTTP {status}."), InfoAction::None));
@@ -648,6 +659,210 @@ impl App {
                 }
             }
         }
+    }
+
+    // ---------- JavaScript ----------
+
+    /// Teruskan tindakan pengguna ke skrip halaman. false = tidak ada skrip, jalankan tindakan biasa.
+    fn js_send(&mut self, kind: &'static str, node: u32, key: &str) -> bool {
+        let Some(p) = self.tab().page.as_mut() else { return false };
+        let Some(js) = p.js.as_mut().filter(|j| j.ready && node != NONE) else { return false };
+        let live = p.ctrls.iter().map(|c| (c.node, dom::Live { value: c.value.clone(), checked: c.checked, sel: c.sel })).collect();
+        js.send(kind, node, key.to_string(), live);
+        true
+    }
+
+    fn js_ctrl(&mut self, kind: &'static str, c: u32, key: &str) -> bool {
+        let node = self.tab().page.as_ref().and_then(|p| p.ctrls.get(c as usize)).map(|c| c.node).unwrap_or(NONE);
+        self.js_send(kind, node, key)
+    }
+
+    /// Klik kiri pada tautan atau elemen yang ditunggu skrip.
+    fn click_link(&mut self, hb: &layout::HitBox) {
+        self.hover = None;
+        let node = self.tab().page.as_ref().and_then(|p| p.doc.origin.get(*p.lay.link_nodes.get(hb.link as usize)? as usize).copied()).unwrap_or(NONE);
+        if !self.js_send("click", node, "") {
+            if let Some(u) = self.link_url(hb) {
+                self.navigate(&u, None, true, false);
+            }
+        }
+    }
+
+    fn set_focus(&mut self, c: Option<u32>) {
+        let Some(p) = self.tab().page.as_mut() else { return };
+        let old = std::mem::replace(&mut p.focus, c);
+        if old != c {
+            let text = |p: &Page, c: Option<u32>| c.filter(|&c| p.ctrls.get(c as usize).is_some_and(|c| matches!(c.kind, CtrlKind::Text { .. } | CtrlKind::Area)));
+            let (from, to) = (text(p, old), text(p, c));
+            if let Some(o) = from {
+                self.js_ctrl("blur", o, "");
+            }
+            if let Some(n) = to {
+                self.js_ctrl("focus", n, "");
+            }
+        }
+    }
+
+    fn on_js(&mut self, ti: usize, o: js::Out) {
+        let saved = self.cur;
+        match o {
+            js::Out::Update { doc, seq } => self.apply_js_doc(ti, *doc, seq),
+            js::Out::Idle { seq } => {
+                if let Some(j) = self.tabs[ti].page.as_mut().and_then(|p| p.js.as_mut()) {
+                    j.idle = seq == j.seq;
+                }
+            }
+            js::Out::Alert(m) => {
+                if let Some(p) = self.tabs[ti].page.as_mut() {
+                    p.info = Some((format!("Pesan dari halaman: {m}"), InfoAction::None));
+                }
+            }
+            js::Out::Dead(m) => {
+                if let Some(p) = self.tabs[ti].page.as_mut() {
+                    p.js = None;
+                    p.info = Some(if self.cfg.proxy_base().is_some() { (m + " Klik untuk memuat lewat Browser Rendering.", InfoAction::Render) } else { (m, InfoAction::None) });
+                }
+            }
+            js::Out::Submit { form, btn } => {
+                self.cur = ti;
+                let found = self.tabs[ti].page.as_ref().and_then(|p| {
+                    let f = p.doc.forms.iter().position(|f| f.node == form)?;
+                    Some((f as u32, p.ctrls.iter().position(|c| btn != NONE && c.node == btn).map(|i| i as u32)))
+                });
+                if let Some((f, b)) = found {
+                    self.submit(f, b);
+                }
+                self.cur = saved;
+            }
+            js::Out::Nav { url, mode } => {
+                let t = &mut self.tabs[ti];
+                let Some(p) = t.page.as_mut() else { return };
+                // Halaman web tidak boleh membuka berkas lokal atau halaman internal.
+                let web = matches!(p.url.scheme(), "http" | "https");
+                if web && !url.starts_with("http://") && !url.starts_with("https://") {
+                    return;
+                }
+                let user = p.js.as_ref().is_some_and(|j| j.seq > 0);
+                t.js_navs = if user { 0 } else { t.js_navs + 1 };
+                if t.js_navs > 4 {
+                    p.info = Some((format!("Halaman terus mengalihkan ke {url}. Klik untuk membuka."), InfoAction::Go(url)));
+                    return;
+                }
+                self.cur = ti;
+                if mode == 2 {
+                    self.reload(false);
+                } else {
+                    self.navigate(&url, None, user && mode == 0, false);
+                }
+                self.cur = saved;
+            }
+        }
+        if saved == ti && self.focus == Focus::Page && self.tabs[ti].loading.is_some() {
+            self.sync_addr();
+        }
+    }
+
+    /// Pasang tampilan baru dari skrip tanpa kehilangan posisi gulir, ketikan, dan gambar.
+    fn apply_js_doc(&mut self, ti: usize, mut doc: Doc, seq: u64) {
+        let cfg = self.cfg.clone();
+        let width = self.page_w();
+        let max_w = (width - 24).max(32) as u32;
+        let t = &mut self.tabs[ti];
+        let Some(p) = t.page.as_mut() else { return };
+        let Some(j) = p.js.as_mut() else { return };
+        let first = !j.ready;
+        j.ready = true;
+        j.acked = seq;
+        // Pengguna sudah mengetik lagi sejak skrip melihat isian: ketikan terbaru yang menang.
+        let stale = first || seq < j.seq;
+        let mut ctrls = std::mem::take(&mut doc.controls);
+        for c in &mut ctrls {
+            // Tampilan pertama dibuat tanpa skrip dan belum punya node yang sama; cocokkan lewat nama.
+            let old = p.ctrls.iter().find(|o| if first { !c.name.is_empty() && o.name == c.name && o.kind == c.kind && o.value != o.initial } else { o.node == c.node });
+            if let Some(o) = old {
+                if stale {
+                    (c.value, c.checked, c.sel) = (o.value.clone(), o.checked, o.sel);
+                }
+                c.cursor = if c.value == o.value { o.cursor.min(c.value.len()) } else { c.value.len() };
+            }
+        }
+        let remap = |i: u32| {
+            let o = p.ctrls.get(i as usize)?;
+            ctrls.iter().position(|c| if first { c.name == o.name && c.kind == o.kind && !c.name.is_empty() } else { c.node == o.node }).map(|i| i as u32)
+        };
+        p.focus = p.focus.and_then(remap);
+        if ti == self.cur {
+            self.popup = self.popup.take().and_then(|pp| Some(Popup { ctrl: remap(pp.ctrl)?, ..pp }));
+        }
+        p.ctrls = ctrls;
+        // Gambar lama tetap di nomornya supaya unduhan yang masih berjalan sampai ke tempat yang benar.
+        let mut images = std::mem::take(&mut p.doc.images);
+        let known = images.len();
+        let map: Vec<u32> = std::mem::take(&mut doc.images)
+            .into_iter()
+            .map(|r| match images.iter().position(|o| o.url == r.url && o.w == r.w && o.h == r.h) {
+                Some(i) => i as u32,
+                None => {
+                    images.push(r);
+                    images.len() as u32 - 1
+                }
+            })
+            .collect();
+        for ni in &mut doc.node_img {
+            ni.1 = map[ni.1 as usize];
+        }
+        doc.images = images;
+        for (i, r) in doc.images.iter().enumerate().skip(known) {
+            let show = cfg.images && i < cfg.max_images as usize;
+            p.imgs.push(ImgSlot { info: ImgInfo { size: r.w.zip(r.h).map(|(w, h)| fit(w, h, max_w)), show }, data: None });
+            if show {
+                t.pending += 1;
+                self.net.submit(Req {
+                    tab: t.id,
+                    gen: t.gen.load(Ordering::Relaxed),
+                    cur_gen: t.gen.clone(),
+                    url: r.url.clone(),
+                    kind: ReqKind::Image { idx: i as u32, max_w, attr_w: r.w, attr_h: r.h },
+                    width,
+                    cfg: cfg.clone(),
+                });
+            }
+        }
+        if !doc.title.is_empty() {
+            t.title = doc.title.clone();
+        }
+        if first && doc.js_needed {
+            p.info = Some(if cfg.proxy_base().is_some() {
+                ("JavaScript ringan belum cukup untuk halaman ini. Klik di sini (atau Ctrl+J) untuk memuat lewat Browser Rendering.".into(), InfoAction::Render)
+            } else {
+                ("JavaScript ringan belum cukup untuk halaman ini; situsnya terlalu berat untuk rbrowse.".into(), InfoAction::None)
+            });
+        }
+        p.doc = doc;
+        p.need_layout = true;
+        p.find_hit = None;
+        self.hover = None;
+    }
+
+    fn js_on(&self) -> bool {
+        self.tabs[self.cur].page.as_ref().is_some_and(|p| self.cfg.js_on(&p.url))
+    }
+
+    fn toggle_js(&mut self) {
+        let Some(url) = self.tabs[self.cur].page.as_ref().map(|p| p.url.clone()) else { return };
+        if !matches!(url.scheme(), "http" | "https" | "file") {
+            self.notice = Some("Buka sebuah situs dulu, lalu nyalakan JavaScript untuk situs itu.".into());
+            return;
+        }
+        let on = !self.cfg.js_on(&url);
+        self.cfg.set_js(&url, on);
+        self.reload(false);
+        self.notice = Some(format!("JavaScript ringan {} untuk {}", if on { "dinyalakan" } else { "dimatikan" }, config::site(&url)));
+    }
+
+    /// Skrip masih mungkin mengirim sesuatu, jadi antarmuka perlu memeriksa saluran.
+    fn js_active(&self) -> bool {
+        self.tabs.iter().any(|t| t.page.as_ref().and_then(|p| p.js.as_ref()).is_some_and(|j| !j.idle))
     }
 
     fn busy(&self) -> bool {
@@ -805,14 +1020,16 @@ impl App {
         let form = ctrl.form;
         match ctrl.kind.clone() {
             CtrlKind::Text { .. } | CtrlKind::Area => {
-                p.focus = Some(c);
                 let len = p.ctrls[c as usize].value.len();
                 p.ctrls[c as usize].cursor = len;
                 self.focus = Focus::Page;
+                self.set_focus(Some(c));
+                self.js_ctrl("click", c, "");
             }
             CtrlKind::Check => {
                 p.ctrls[c as usize].checked ^= true;
-                p.focus = Some(c);
+                self.set_focus(Some(c));
+                self.js_ctrl("click", c, "");
             }
             CtrlKind::Radio => {
                 let name = ctrl.name.clone();
@@ -821,35 +1038,38 @@ impl App {
                         o.checked = i as u32 == c;
                     }
                 }
-                p.focus = Some(c);
+                self.set_focus(Some(c));
+                self.js_ctrl("click", c, "");
             }
             CtrlKind::Submit => {
-                p.focus = Some(c);
-                if form != NONE {
+                self.set_focus(Some(c));
+                if !self.js_ctrl("click", c, "") && form != NONE {
                     self.submit(form, Some(c));
                 }
             }
-            CtrlKind::Reset => {
-                p.focus = Some(c);
+            CtrlKind::Reset | CtrlKind::Button => {
+                self.set_focus(Some(c));
+                self.js_ctrl("click", c, "");
             }
             CtrlKind::Select(opts) => {
-                p.focus = Some(c);
                 let sel = ctrl.sel;
+                self.set_focus(Some(c));
                 self.popup = Some(Popup { ctrl: c, x: sx, y: sy, w: 0, scroll: sel.saturating_sub(3).min(opts.len().saturating_sub(1)) });
             }
-            CtrlKind::Button | CtrlKind::Hidden | CtrlKind::File => {}
+            CtrlKind::Hidden | CtrlKind::File => {}
         }
     }
 
     fn focus_next(&mut self, back: bool) {
         let Some(p) = self.tab().page.as_mut() else { return };
+        let has_js = p.js.is_some();
         let order: Vec<u32> = p
             .lay
             .boxes
             .iter()
             .filter(|b| b.ctrl != NONE)
             .map(|b| b.ctrl)
-            .filter(|&c| !matches!(p.ctrls[c as usize].kind, CtrlKind::Hidden | CtrlKind::Button | CtrlKind::File))
+            .filter(|&c| !matches!(p.ctrls[c as usize].kind, CtrlKind::Hidden | CtrlKind::File) && (has_js || p.ctrls[c as usize].kind != CtrlKind::Button))
             .collect();
         if order.is_empty() {
             return;
@@ -862,9 +1082,10 @@ impl App {
             (Some(i), true) => (i + order.len() - 1) % order.len(),
         };
         let c = order[next];
-        p.focus = Some(c);
         let len = p.ctrls[c as usize].value.len();
         p.ctrls[c as usize].cursor = len;
+        self.set_focus(Some(c));
+        let Some(p) = self.tab().page.as_mut() else { return };
         // Gulir agar kontrol terlihat.
         if let Some(b) = p.lay.boxes.iter().find(|b| b.ctrl == c) {
             let by = b.y;
@@ -885,6 +1106,7 @@ impl App {
         match kind {
             CtrlKind::Text { .. } | CtrlKind::Area => {
                 let c = &mut p.ctrls[fc as usize];
+                let before = c.value.clone();
                 let mut e = Edit { text: std::mem::take(&mut c.value), cur: c.cursor.min(c.cursor), all: false };
                 e.cur = e.cur.min(e.text.len());
                 let mut used = true;
@@ -893,7 +1115,8 @@ impl App {
                     (0xff0d | 0xff8d, _) => {
                         c.value = e.text;
                         c.cursor = e.cur;
-                        if form != NONE {
+                        if !self.js_ctrl("enter", fc, "") && form != NONE {
+                            let Some(p) = self.tabs[self.cur].page.as_ref() else { return true };
                             // Kirim dengan tombol submit pertama formulir, bila ada.
                             let btn = p.ctrls.iter().position(|o| o.form == form && o.kind == CtrlKind::Submit).map(|i| i as u32);
                             self.submit(form, btn);
@@ -901,8 +1124,8 @@ impl App {
                         return true;
                     }
                     (0xff1b, _) => {
-                        p.focus = None;
                         c.value = e.text;
+                        self.set_focus(None);
                         return true;
                     }
                     (0xff52, _) if kind == CtrlKind::Area => {
@@ -931,8 +1154,13 @@ impl App {
                     }
                     _ => used = false,
                 }
+                let changed = before != e.text;
                 c.value = e.text;
                 c.cursor = e.cur;
+                if changed {
+                    let key = ch.filter(|c| !c.is_control()).map(String::from).unwrap_or_else(|| if ks == 0xff08 { "Backspace".into() } else { "Unidentified".into() });
+                    self.js_ctrl("input", fc, &key);
+                }
                 used
             }
             CtrlKind::Check | CtrlKind::Radio if ks == 0x20 => {
@@ -940,15 +1168,20 @@ impl App {
                 self.activate_ctrl(fc, x, y);
                 true
             }
-            CtrlKind::Submit if ks == 0x20 || ks == 0xff0d => {
+            CtrlKind::Submit | CtrlKind::Button if ks == 0x20 || ks == 0xff0d => {
                 self.activate_ctrl(fc, 0, 0);
                 true
             }
             CtrlKind::Select(opts) => {
                 let c = &mut p.ctrls[fc as usize];
                 match ks {
-                    0xff52 => c.sel = c.sel.saturating_sub(1),
-                    0xff54 => c.sel = (c.sel + 1).min(opts.len().saturating_sub(1)),
+                    0xff52 | 0xff54 => {
+                        let old = c.sel;
+                        c.sel = if ks == 0xff52 { c.sel.saturating_sub(1) } else { c.sel.saturating_add(1).min(opts.len().saturating_sub(1)) };
+                        if c.sel != old {
+                            self.js_ctrl("change", fc, "");
+                        }
+                    }
                     0x20 | 0xff0d => {
                         let (x, y) = p.lay.boxes.iter().find(|b| b.ctrl == fc).map(|b| (b.x, b.y + b.h - p.scroll)).unwrap_or((0, 0));
                         let top = self.content_top();
@@ -984,6 +1217,7 @@ impl App {
                             let cur = c.cursor.min(c.value.len());
                             c.value.insert_str(cur, &s);
                             c.cursor = cur + s.len();
+                            self.js_ctrl("input", fc, "Unidentified");
                         }
                     }
                 }
@@ -1023,6 +1257,7 @@ impl App {
         let t = &self.tabs[self.cur];
         let loading = t.loading.is_some() || t.pending > 0;
         let panel = self.panel.as_ref().map(|p| p.kind);
+        let site = t.page.as_ref().is_some_and(|p| p.url.scheme() != "about");
         let via_js = t.page.as_ref().is_some_and(|p| p.via == Via::ProxyRender);
         let b = |cmd, label, icon, enabled, pressed, gap| Button { cmd, label, icon, enabled, pressed, gap };
         vec![
@@ -1036,7 +1271,7 @@ impl App {
             b(Cmd::HistPanel, "Riwayat", &icons::HISTORY, true, panel == Some(PanelKind::History), false),
             b(Cmd::Reading, "Baca", &icons::READ, true, t.reading, true),
             b(Cmd::Downloads, "Unduhan", &icons::DOWNLOAD, true, false, false),
-            b(Cmd::Render, "JS", &icons::JS, self.cfg.proxy_base().is_some(), via_js, false),
+            b(Cmd::ToggleJs, "JS", &icons::JS, site, via_js || self.js_on(), false),
         ]
     }
 
@@ -1227,6 +1462,7 @@ impl App {
         fb.rect(0, sy, w, STATUS_H, chrome::FACE);
         let mode = match (self.cfg.proxy_base().is_some(), t.page.as_ref().map(|p| p.via)) {
             (_, Some(Via::ProxyRender)) => "Proxy+JS",
+            _ if t.page.as_ref().is_some_and(|p| p.js.is_some()) => "Langsung+JS",
             (true, Some(Via::Direct)) if t.page.as_ref().is_some_and(|p| matches!(p.url.scheme(), "http" | "https")) => "Langsung*",
             (true, _) => "Proxy",
             (false, _) => "Langsung",
@@ -1269,7 +1505,11 @@ impl App {
             if t.reading {
                 s + "Mode baca (F9 untuk kembali)"
             } else {
-                s + &format!("Selesai · {} tautan, {} gambar", p.lay.links.len(), p.imgs.iter().filter(|i| i.data.is_some()).count())
+                let run = p.js.as_ref().is_some_and(|j| !j.ready);
+                if run {
+                    s += "Menjalankan JavaScript… · ";
+                }
+                s + &format!("Selesai · {} tautan, {} gambar", p.lay.links.iter().filter(|l| !l.is_empty()).count(), p.imgs.iter().filter(|i| i.data.is_some()).count())
             }
         } else {
             String::new()
@@ -1287,7 +1527,10 @@ impl App {
             if let Some(p) = self.tab().page.as_mut() {
                 if let CtrlKind::Select(opts) = &p.ctrls[pp.ctrl as usize].kind {
                     if i < opts.len() && y < pp.y + 16 * rh + 2 {
-                        p.ctrls[pp.ctrl as usize].sel = i;
+                        let old = std::mem::replace(&mut p.ctrls[pp.ctrl as usize].sel, i);
+                        if old != i {
+                            self.js_ctrl("change", pp.ctrl, "");
+                        }
                     }
                 }
             }
@@ -1365,7 +1608,8 @@ impl App {
                 v
             }
             4 => vec![
-                Entry::new("Muat ulang dengan JavaScript", "Ctrl+J", Cmd::Render),
+                Entry::new(if self.js_on() { "Matikan JavaScript di situs ini" } else { "Nyalakan JavaScript di situs ini" }, "Ctrl+Shift+J", Cmd::ToggleJs).enabled(has_page),
+                Entry::new("Muat ulang lewat Browser Rendering", "Ctrl+J", Cmd::Render),
                 Entry::new("Buka langsung tanpa proxy", "", Cmd::Direct).enabled(self.cfg.proxy_base().is_some()),
                 Entry::new("Riwayat lengkap", "", Cmd::ShowHistory),
                 Entry::sep(),
@@ -1514,6 +1758,7 @@ impl App {
             Cmd::OrganizeFavorites => self.navigate("about:bookmarks", None, true, false),
             Cmd::ShowHistory => self.navigate("about:history", None, true, false),
             Cmd::Render => self.render_reload(),
+            Cmd::ToggleJs => self.toggle_js(),
             Cmd::Direct => {
                 if let Some(e) = self.tabs[self.cur].hist.get(self.tabs[self.cur].hpos) {
                     let u = e.url.clone();
@@ -1534,8 +1779,8 @@ impl App {
     fn info_click(&mut self) {
         let act = self.tabs[self.cur].page.as_ref().and_then(|p| p.info.as_ref()).map(|i| i.1.clone());
         match act {
-            Some(InfoAction::Settings) => self.navigate("about:settings", None, true, false),
             Some(InfoAction::Render) => self.render_reload(),
+            Some(InfoAction::EnableJs) => self.toggle_js(),
             Some(InfoAction::Go(u)) => self.navigate(&u, None, true, false),
             _ => {}
         }
@@ -1555,8 +1800,14 @@ impl App {
 
     fn link_url(&self, b: &layout::HitBox) -> Option<String> {
         let p = self.tabs[self.cur].page.as_ref()?;
-        p.lay.links.get(b.link as usize).cloned()
+        p.lay.links.get(b.link as usize).filter(|u| !u.is_empty()).cloned()
     }
+}
+
+/// Ukuran gambar setelah dibatasi lebar halaman.
+fn fit(w: u32, h: u32, max_w: u32) -> (u32, u32) {
+    let (w, h) = if w > max_w { (max_w, (h as u64 * max_w as u64 / w as u64) as u32) } else { (w, h) };
+    (w, h.max(1))
 }
 
 /// Jalankan Ruztpi Picture Viewer (rpv) untuk sebuah berkas.
@@ -1825,7 +2076,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tabs: Vec::new(),
         cur: 0,
         cfg,
-        net: Net::new(tx, 3),
+        net: Net::new(tx.clone(), 3),
+        tx,
         rx,
         next_id: 1,
         addr: Edit::default(),
@@ -1876,7 +2128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => {
                 if dirty {
                     conn.poll_for_event()?
-                } else if app.busy() || app.notice.as_deref() == Some("Mengunduh…") {
+                } else if app.busy() || app.js_active() || app.notice.as_deref() == Some("Mengunduh…") {
                     match conn.poll_for_event()? {
                         Some(e) => Some(e),
                         None => {
@@ -2052,7 +2304,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let buttons = app.buttons();
                         let (spans, _) = chrome::button_spans(&mut fonts, &buttons, app.w);
                         if let Some((btn_, _)) = buttons.iter().zip(&spans).find(|(_, &(bx, bw))| x >= bx && x < bx + bw) {
-                            if btn_.enabled || btn_.cmd == Cmd::Render {
+                            if btn_.enabled {
                                 let cmd = btn_.cmd.clone();
                                 app.run(cmd);
                             }
@@ -2165,20 +2417,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         Some(hb) => {
-                            if let Some(u) = app.link_url(&hb) {
-                                if btn == 2 {
-                                    app.new_tab(Some(u), false);
-                                } else if btn == 1 {
-                                    app.hover = None;
-                                    app.navigate(&u, None, true, false);
-                                }
+                            if btn == 1 {
+                                app.click_link(&hb);
+                            } else if let Some(u) = app.link_url(&hb).filter(|_| btn == 2) {
+                                app.new_tab(Some(u), false);
                             }
                         }
-                        None => {
-                            if let Some(p) = app.tab().page.as_mut() {
-                                p.focus = None;
-                            }
-                        }
+                        None => app.set_focus(None),
                     }
                 }
                 Event::KeyPress(k) => {
@@ -2259,7 +2504,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         (0xff53, false, true) => Some(Cmd::Forward),
                         (0xff50, false, true) => Some(Cmd::Home),
                         (0xffc2, ..) | (0x72, true, _) => Some(Cmd::Refresh),
-                        (0x6a, true, _) => Some(Cmd::Render),
+                        (0x6a, true, _) => Some(if shift { Cmd::ToggleJs } else { Cmd::Render }),
                         (0x64, true, _) => Some(Cmd::AddFavorite),
                         (0x62, true, _) => Some(Cmd::OrganizeFavorites),
                         (0x69, true, _) => Some(Cmd::FavPanel),

@@ -1,12 +1,11 @@
 //! Mengurai HTML (html5ever) ke pohon ringkas berbasis indeks, lalu menghitung gaya tiap elemen.
 
 use crate::css::{self, Align, Display, Len, Sheet, Val, Ws};
-use html5ever::tendril::TendrilSink;
-use html5ever::{ParseOpts, parse_document, tree_builder::TreeBuilderOpts};
-use markup5ever_rcdom::{Handle, NodeData, RcDom};
+use crate::tree::{Data, Tree};
+use std::collections::{HashMap, HashSet};
 use url::Url;
 
-pub const NONE: u32 = u32::MAX;
+pub use crate::tree::NONE;
 pub const LINK: u32 = 0x1a0dab;
 
 pub enum Kind {
@@ -63,12 +62,19 @@ pub struct Control {
     pub rows: u32,
     pub cursor: usize,
     pub placeholder: String,
+    /// Node asal di pohon (dipakai JavaScript).
+    pub node: u32,
+    /// Nilai saat halaman dibuat, untuk mengetahui apakah pengguna sudah mengubahnya.
+    pub initial: String,
 }
+
+
 
 #[derive(Clone, Debug)]
 pub struct Form {
     pub action: Url,
     pub post: bool,
+    pub node: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -93,9 +99,35 @@ pub struct Doc {
     pub refresh: Option<(u32, Url)>,
     pub js_needed: bool,
     pub body: u32,
+    /// Halaman ber-JavaScript: node dokumen -> node pohon. Kosong bila JavaScript mati.
+    pub origin: Vec<u32>,
+    /// Elemen bukan tautan yang bisa diklik karena punya penangan klik, terurut.
+    pub clickable: Vec<u32>,
+}
+
+/// Nilai kontrol formulir yang sudah diubah pengguna atau skrip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Live {
+    pub value: String,
+    pub checked: bool,
+    pub sel: usize,
+}
+
+/// Keadaan dari JavaScript yang ikut menentukan tampilan.
+#[derive(Default)]
+pub struct Script {
+    pub live: HashMap<u32, Live>,
+    /// Node dengan penangan klik sendiri.
+    pub click: HashSet<u32>,
+    /// Ada penangan klik di dokumen, jadi elemen yang berperan tombol juga bisa diklik.
+    pub delegated: bool,
 }
 
 impl Doc {
+    pub fn is_clickable(&self, n: u32) -> bool {
+        self.clickable.binary_search(&n).is_ok()
+    }
+
     /// Elemen yang paling mungkin berisi artikel: <article>/<main> bila cukup berisi, selain itu
     /// induk dari paragraf terbanyak. Jatuh ke <body>.
     pub fn main_content(&self) -> u32 {
@@ -175,7 +207,8 @@ struct Builder<'a> {
     script_count: u32,
     noscript_text: String,
     width: i32,
-    _p: std::marker::PhantomData<&'a ()>,
+    t: &'a Tree,
+    script: Option<&'a Script>,
 }
 
 pub struct BuildOpts {
@@ -184,12 +217,21 @@ pub struct BuildOpts {
     pub font_size: u16,
 }
 
+/// Lembar gaya halaman, disimpan agar tidak diurai ulang saat skrip mengubah halaman.
+#[derive(Default)]
+pub struct Styles {
+    links: Vec<Url>,
+    text: Vec<String>,
+    pub sheet: Sheet,
+}
+
 /// Mengurai HTML. `fetch_css` dipanggil untuk tiap lembar gaya eksternal (bila CSS aktif).
-pub fn build(html: &str, url: &Url, opts: &BuildOpts, mut fetch_css: impl FnMut(&Url) -> Option<String>) -> Doc {
-    let dom = {
-        let o = ParseOpts { tree_builder: TreeBuilderOpts { scripting_enabled: false, ..Default::default() }, ..Default::default() };
-        parse_document(RcDom::default(), o).one(html)
-    };
+pub fn build(html: &str, url: &Url, opts: &BuildOpts, fetch_css: impl FnMut(&Url) -> Option<String>) -> Doc {
+    let tree = Tree::parse(html, false);
+    build_tree(&tree, url, opts, None, &mut Styles::default(), fetch_css)
+}
+
+pub fn build_tree(tree: &Tree, url: &Url, opts: &BuildOpts, script: Option<&Script>, styles: &mut Styles, mut fetch_css: impl FnMut(&Url) -> Option<String>) -> Doc {
     let mut b = Builder {
         doc: Doc {
             nodes: Vec::new(),
@@ -204,6 +246,8 @@ pub fn build(html: &str, url: &Url, opts: &BuildOpts, mut fetch_css: impl FnMut(
             refresh: None,
             js_needed: false,
             body: NONE,
+            origin: Vec::new(),
+            clickable: Vec::new(),
         },
         css_text: Vec::new(),
         css_links: Vec::new(),
@@ -211,19 +255,19 @@ pub fn build(html: &str, url: &Url, opts: &BuildOpts, mut fetch_css: impl FnMut(
         script_count: 0,
         noscript_text: String::new(),
         width: opts.width,
-        _p: Default::default(),
+        t: tree,
+        script,
     };
     // Lintasan pertama: head (judul, base, meta refresh, stylesheet).
-    b.scan_head(&dom.document, 0);
-    b.convert(&dom.document, NONE, 0);
-    drop(dom);
+    b.scan_head(0, 0);
+    b.convert(0, NONE, 0);
     let mut doc = b.doc;
     if doc.body == NONE && !doc.nodes.is_empty() {
         doc.body = 0;
     }
 
-    let mut sheet = Sheet::default();
-    if opts.css {
+    if opts.css && (styles.links != b.css_links || styles.text != b.css_text) {
+        let mut sheet = Sheet::default();
         let mut total = 0usize;
         for l in b.css_links.iter().take(6) {
             if total > 800_000 {
@@ -237,8 +281,9 @@ pub fn build(html: &str, url: &Url, opts: &BuildOpts, mut fetch_css: impl FnMut(
         for t in &b.css_text {
             sheet.add(t, opts.width);
         }
+        *styles = Styles { links: b.css_links, text: b.css_text, sheet };
     }
-    compute_styles(&mut doc, &sheet, opts);
+    compute_styles(&mut doc, &styles.sheet, opts);
 
     // Perkiraan: halaman yang isinya baru muncul lewat JavaScript.
     let mut txt = String::new();
@@ -248,7 +293,7 @@ pub fn build(html: &str, url: &Url, opts: &BuildOpts, mut fetch_css: impl FnMut(
     let words = txt.split_whitespace().count();
     let ns = b.noscript_text.to_ascii_lowercase();
     let asks_js = ns.contains("javascript") && (ns.contains("enable") || ns.contains("aktifkan") || ns.contains("requires") || ns.contains("need"));
-    doc.js_needed = (words < 40 && b.script_count >= 2) || (asks_js && words < 150);
+    doc.js_needed = if script.is_some() { words < 3 && doc.controls.is_empty() && doc.images.is_empty() && b.script_count > 0 } else { (words < 40 && b.script_count >= 2) || (asks_js && words < 150) };
     doc
 }
 
@@ -272,10 +317,6 @@ fn visible_text(doc: &Doc, n: u32, out: &mut String, cap: usize) {
     }
 }
 
-fn get_attr<'h>(attrs: &'h [html5ever::Attribute], name: &str) -> Option<&'h str> {
-    attrs.iter().find(|a| &*a.name.local == name).map(|a| &*a.value)
-}
-
 impl<'a> Builder<'a> {
     fn resolve(&self, s: &str) -> Option<Url> {
         let s = s.trim();
@@ -285,31 +326,26 @@ impl<'a> Builder<'a> {
         self.doc.base.join(s).ok()
     }
 
-    fn scan_head(&mut self, h: &Handle, depth: u32) {
+    fn scan_head(&mut self, h: u32, depth: u32) {
         if depth > 64 {
             return;
         }
-        if let NodeData::Element { name, attrs, .. } = &h.data {
-            let tag = &*name.local;
-            let attrs = attrs.borrow();
-            match tag {
+        let t = self.t;
+        let get_attr = |name: &str| t.attr(h, name);
+        if let Data::Elem { tag, .. } = &t.nodes[h as usize].data {
+            match tag.as_str() {
                 "base" => {
-                    if let Some(u) = get_attr(&attrs, "href").and_then(|s| self.doc.base.join(s).ok()) {
+                    if let Some(u) = get_attr("href").and_then(|s| self.doc.base.join(s).ok()) {
                         self.doc.base = u;
                     }
                 }
                 "title" if self.doc.title.is_empty() => {
-                    let mut t = String::new();
-                    for c in h.children.borrow().iter() {
-                        if let NodeData::Text { contents } = &c.data {
-                            t.push_str(&contents.borrow());
-                        }
-                    }
+                    let t = t.text_of(h);
                     self.doc.title = t.split_whitespace().collect::<Vec<_>>().join(" ");
                 }
                 "meta" => {
-                    if get_attr(&attrs, "http-equiv").is_some_and(|v| v.eq_ignore_ascii_case("refresh")) {
-                        if let Some(c) = get_attr(&attrs, "content") {
+                    if get_attr("http-equiv").is_some_and(|v| v.eq_ignore_ascii_case("refresh")) {
+                        if let Some(c) = get_attr("content") {
                             let (secs, rest) = c.split_once([';', ',']).unwrap_or((c, ""));
                             let rest = rest.trim();
                             let target = rest
@@ -327,14 +363,14 @@ impl<'a> Builder<'a> {
                     }
                 }
                 "link" => {
-                    let rel = get_attr(&attrs, "rel").unwrap_or("").to_ascii_lowercase();
-                    let media = get_attr(&attrs, "media").unwrap_or("").to_ascii_lowercase();
+                    let rel = get_attr("rel").unwrap_or("").to_ascii_lowercase();
+                    let media = get_attr("media").unwrap_or("").to_ascii_lowercase();
                     if rel.split_whitespace().any(|r| r == "stylesheet")
                         && !rel.contains("alternate")
                         && (media.is_empty() || media.contains("screen") || media.contains("all") || media.contains("width"))
                         && !media.contains("print")
                     {
-                        if let Some(u) = get_attr(&attrs, "href").and_then(|s| self.resolve(s)) {
+                        if let Some(u) = get_attr("href").and_then(|s| self.resolve(s)) {
                             if matches!(u.scheme(), "http" | "https") {
                                 self.css_links.push(u);
                             }
@@ -342,33 +378,31 @@ impl<'a> Builder<'a> {
                     }
                 }
                 "style" => {
-                    let media = get_attr(&attrs, "media").unwrap_or("").to_ascii_lowercase();
+                    let media = get_attr("media").unwrap_or("").to_ascii_lowercase();
                     if !media.contains("print") {
-                        let mut t = String::new();
-                        for c in h.children.borrow().iter() {
-                            if let NodeData::Text { contents } = &c.data {
-                                t.push_str(&contents.borrow());
-                            }
-                        }
+                        let t = t.text_of(h);
                         self.css_text.push(t);
                     }
                 }
                 "script" => self.script_count += 1,
                 "noscript" => {
-                    let mut t = String::new();
-                    collect_text(h, &mut t, 0);
-                    self.noscript_text.push_str(&t);
+                    self.noscript_text.push_str(&t.text_of(h));
                 }
                 _ => {}
             }
         }
-        for c in h.children.borrow().iter() {
+        for &c in &t.nodes[h as usize].kids {
             self.scan_head(c, depth + 1);
         }
     }
 
     fn push(&mut self, parent: u32, kind: Kind) -> u32 {
         let id = self.doc.nodes.len() as u32;
+        if self.script.is_some() {
+            // Elemen tambahan (mis. label bingkai) mewarisi asal induknya; convert() mengoreksi sisanya.
+            let o = if parent == NONE { NONE } else { self.doc.origin[parent as usize] };
+            self.doc.origin.push(o);
+        }
         self.doc.nodes.push(Node { parent, children: Vec::new(), kind });
         if parent != NONE {
             self.doc.nodes[parent as usize].children.push(id);
@@ -376,49 +410,61 @@ impl<'a> Builder<'a> {
         id
     }
 
-    fn convert(&mut self, h: &Handle, parent: u32, depth: u32) {
+    /// Elemen yang mendapat kotak klik karena JavaScript.
+    fn wants_click(&self, h: u32, tag: &str) -> bool {
+        let Some(sc) = self.script else { return false };
+        let has = |a: &str| self.t.attr(h, a).is_some();
+        sc.click.contains(&h) && !matches!(tag, "body" | "html")
+            || has("onclick")
+            || tag == "summary"
+            || tag == "a" && has("href")
+            || sc.delegated && (self.t.attr(h, "role") == Some("button") || has("data-toggle") || has("data-bs-toggle") || has("data-target") || has("aria-expanded"))
+    }
+
+    fn convert(&mut self, h: u32, parent: u32, depth: u32) {
         // Pohon yang terlalu dalam diratakan ke induk terakhir.
         let (parent, depth) = if depth > 200 { (parent, depth - 1) } else { (parent, depth) };
-        match &h.data {
-            NodeData::Document => {
-                for c in h.children.borrow().iter() {
+        let tree = self.t;
+        match &tree.nodes[h as usize].data {
+            Data::Root => {
+                for &c in &tree.nodes[h as usize].kids {
                     self.convert(c, parent, depth + 1);
                 }
             }
-            NodeData::Text { contents } => {
+            Data::Text(t) => {
                 if parent == NONE {
                     return;
                 }
-                let t = contents.borrow();
                 // Gabungkan dengan node teks sebelumnya bila bersebelahan.
                 if let Some(&last) = self.doc.nodes[parent as usize].children.last() {
                     if let Kind::Text(s) = &mut self.doc.nodes[last as usize].kind {
-                        s.push_str(&t);
+                        s.push_str(t);
                         return;
                     }
                 }
-                self.push(parent, Kind::Text(t.to_string()));
+                self.push(parent, Kind::Text(t.clone()));
             }
-            NodeData::Element { name, attrs, .. } => {
-                let tag = name.local.to_string();
-                if SKIP.contains(&tag.as_str()) {
+            Data::Elem { tag, attrs, html } => {
+                if !html || SKIP.contains(&tag.as_str()) || self.script.is_some() && tag == "noscript" {
                     return;
                 }
-                if !matches!(name.ns.as_ref(), "http://www.w3.org/1999/xhtml") {
-                    return;
+                let id = self.push(parent, Kind::Elem { tag: tag.clone(), attrs: attrs.clone() });
+                if self.script.is_some() {
+                    self.doc.origin[id as usize] = h;
+                    if self.wants_click(h, tag) {
+                        self.doc.clickable.push(id);
+                    }
                 }
-                let attrs: Vec<(String, String)> = attrs.borrow().iter().map(|a| (a.name.local.to_string(), a.value.to_string())).collect();
-                let id = self.push(parent, Kind::Elem { tag: tag.clone(), attrs });
                 match tag.as_str() {
                     "body" if self.doc.body == NONE => self.doc.body = id,
                     "form" => {
                         let action = self.doc.attr(id, "action").and_then(|a| self.resolve(a)).unwrap_or_else(|| self.doc.base.clone());
                         let post = self.doc.attr(id, "method").is_some_and(|m| m.eq_ignore_ascii_case("post"));
-                        self.doc.forms.push(Form { action, post });
+                        self.doc.forms.push(Form { action, post, node: h });
                         self.form_stack.push(self.doc.forms.len() as u32 - 1);
                     }
                     "img" => self.add_img(id),
-                    "input" | "textarea" | "select" | "button" => self.add_ctrl(id, &tag, h),
+                    "input" | "textarea" | "select" | "button" => self.add_ctrl(id, tag, h),
                     "iframe" | "frame" | "video" | "audio" => {
                         // Tampilkan sebagai tautan.
                         let src = self.doc.attr(id, "src").map(str::to_string);
@@ -442,7 +488,7 @@ impl<'a> Builder<'a> {
                 if matches!(tag.as_str(), "select" | "textarea") {
                     return; // isi sudah dibaca ke kontrol
                 }
-                for c in h.children.borrow().iter() {
+                for &c in &tree.nodes[h as usize].kids {
                     self.convert(c, id, depth + 1);
                 }
                 if tag == "form" {
@@ -496,7 +542,23 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn add_ctrl(&mut self, id: u32, tag: &str, h: &Handle) {
+    fn add_ctrl(&mut self, id: u32, tag: &str, h: u32) {
+        let mut c = self.make_ctrl(id, tag, h);
+        c.node = h;
+        if let Some(l) = self.script.and_then(|s| s.live.get(&h)) {
+            c.checked = l.checked;
+            c.sel = l.sel;
+            if matches!(c.kind, CtrlKind::Text { .. } | CtrlKind::Area | CtrlKind::Hidden) {
+                c.value = l.value.clone();
+                c.cursor = c.value.len();
+            }
+        }
+        c.initial = c.value.clone();
+        self.doc.controls.push(c);
+        self.doc.node_ctrl.push((id, self.doc.controls.len() as u32 - 1));
+    }
+
+    fn make_ctrl(&self, id: u32, tag: &str, h: u32) -> Control {
         let d = &self.doc;
         let ty = d.attr(id, "type").unwrap_or("").to_ascii_lowercase();
         let name = d.attr(id, "name").unwrap_or("").to_string();
@@ -505,16 +567,15 @@ impl<'a> Builder<'a> {
         let placeholder = d.attr(id, "placeholder").or_else(|| d.attr(id, "aria-label")).unwrap_or("").to_string();
         let kind = match tag {
             "textarea" => {
-                let mut t = String::new();
-                collect_text(h, &mut t, 0);
+                let t = self.t.text_of(h);
                 value = t.strip_prefix('\n').unwrap_or(&t).to_string();
                 CtrlKind::Area
             }
             "select" => {
                 let mut opts = Vec::new();
                 let mut sel = 0;
-                collect_options(h, &mut opts, &mut sel, 0);
-                let c = Control {
+                collect_options(self.t, h, &mut opts, &mut sel, 0);
+                return Control {
                     kind: CtrlKind::Select(opts),
                     name,
                     value,
@@ -525,17 +586,15 @@ impl<'a> Builder<'a> {
                     rows: 1,
                     cursor: 0,
                     placeholder,
+                    node: h,
+                    initial: String::new(),
                 };
-                self.doc.controls.push(c);
-                self.doc.node_ctrl.push((id, self.doc.controls.len() as u32 - 1));
-                return;
             }
             "button" => {
-                let mut t = String::new();
-                collect_text(h, &mut t, 0);
+                let t = self.t.text_of(h);
                 let label = t.split_whitespace().collect::<Vec<_>>().join(" ");
                 let label = if label.is_empty() { d.attr(id, "aria-label").unwrap_or("Tombol").to_string() } else { label };
-                let c = Control {
+                return Control {
                     kind: match ty.as_str() {
                         "button" => CtrlKind::Button,
                         "reset" => CtrlKind::Reset,
@@ -550,10 +609,9 @@ impl<'a> Builder<'a> {
                     rows: 1,
                     cursor: 0,
                     placeholder: label,
+                    node: h,
+                    initial: String::new(),
                 };
-                self.doc.controls.push(c);
-                self.doc.node_ctrl.push((id, self.doc.controls.len() as u32 - 1));
-                return;
             }
             _ => match ty.as_str() {
                 "hidden" => CtrlKind::Hidden,
@@ -575,46 +633,48 @@ impl<'a> Builder<'a> {
         let chars = d.attr(id, "size").or_else(|| d.attr(id, "cols")).and_then(|s| s.parse().ok()).unwrap_or(if kind == CtrlKind::Area { 40 } else { 20 });
         let rows = d.attr(id, "rows").and_then(|s| s.parse().ok()).unwrap_or(3).clamp(1, 30);
         let cursor = value.len();
-        let c = Control { kind, name, value, checked, sel: 0, form: self.form_stack.last().copied().unwrap_or(NONE), chars, rows, cursor, placeholder };
-        self.doc.controls.push(c);
-        self.doc.node_ctrl.push((id, self.doc.controls.len() as u32 - 1));
+        Control { kind, name, value, checked, sel: 0, form: self.form_stack.last().copied().unwrap_or(NONE), chars, rows, cursor, placeholder, node: h, initial: String::new() }
     }
 }
 
-fn collect_text(h: &Handle, out: &mut String, depth: u32) {
-    if depth > 50 {
-        return;
-    }
-    for c in h.children.borrow().iter() {
-        match &c.data {
-            NodeData::Text { contents } => out.push_str(&contents.borrow()),
-            NodeData::Element { .. } => collect_text(c, out, depth + 1),
-            _ => {}
-        }
-    }
-}
-
-fn collect_options(h: &Handle, opts: &mut Vec<(String, String)>, sel: &mut usize, depth: u32) {
+pub fn collect_options(t: &Tree, h: u32, opts: &mut Vec<(String, String)>, sel: &mut usize, depth: u32) {
     if depth > 4 {
         return;
     }
-    for c in h.children.borrow().iter() {
-        if let NodeData::Element { name, attrs, .. } = &c.data {
-            if &*name.local == "option" {
-                let a = attrs.borrow();
-                let mut label = String::new();
-                collect_text(c, &mut label, 0);
-                let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
-                let value = get_attr(&a, "value").map(str::to_string).unwrap_or_else(|| label.clone());
-                if get_attr(&a, "selected").is_some() {
-                    *sel = opts.len();
-                }
-                opts.push((value, label));
-            } else {
-                collect_options(c, opts, sel, depth + 1);
+    for &c in &t.nodes[h as usize].kids {
+        if t.tag(c) == "option" {
+            let label = t.text_of(c).split_whitespace().collect::<Vec<_>>().join(" ");
+            let value = t.attr(c, "value").map(str::to_string).unwrap_or_else(|| label.clone());
+            if t.attr(c, "selected").is_some() {
+                *sel = opts.len();
             }
+            opts.push((value, label));
+        } else {
+            collect_options(t, c, opts, sel, depth + 1);
         }
     }
+}
+
+/// Apakah elemen disembunyikan CSS (dipakai getComputedStyle, tanpa menghitung gaya seluruh halaman).
+pub fn hidden(t: &Tree, sheet: &Sheet, n: u32) -> bool {
+    let mut vals = Vec::new();
+    sheet.matching(t, n, &mut vals);
+    if let Some(st) = t.attr(n, "style") {
+        vals.extend(css::parse_decls(st).into_iter().map(|v| v.0));
+    }
+    let mut none = t.attr(n, "hidden").is_some() || ua_display(t.tag(n)) == Display::None;
+    for v in &vals {
+        match v {
+            Val::Display(d) => none = *d == Display::None,
+            Val::Hidden => none = true,
+            _ => {}
+        }
+    }
+    none
+}
+
+pub fn is_block(tag: &str) -> bool {
+    !matches!(ua_display(tag), Display::Inline | Display::InlineBlock | Display::None)
 }
 
 /// Pilih kandidat srcset: yang lebarnya terkecil namun >= lebar tampilan, atau yang terbesar bila semua lebih kecil.

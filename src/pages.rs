@@ -42,7 +42,7 @@ fn mode_box(cfg: &Config) -> String {
     match cfg.proxy_base() {
         None => "<div class=box><b>Server proxy: belum diisi (mode langsung).</b><br>
             Ruztpi Browser mengambil halaman sendiri langsung dari internet, memakai CSS dasar, gambar, dan formulir,
-            tetapi <b>tidak menjalankan JavaScript</b>. Situs berita, Wikipedia, forum, dan mesin pencari versi ringan
+            dan <b>JavaScript mati</b> kecuali Anda menyalakannya per situs lewat tombol JS. Situs berita, Wikipedia, forum, dan mesin pencari versi ringan
             tampil baik. Situs berat yang isinya dibuat JavaScript (aplikasi web, sebagian toko daring, media sosial)
             mungkin kosong atau berantakan.<br>
             Untuk situs seperti itu, pasang Cloudflare Worker gratis dari repositori rbrowse lalu isi alamatnya di
@@ -88,7 +88,10 @@ fn settings(cfg: &Config, msg: Option<&str>) -> String {
 <p>Alamat server<br><input name=proxy size=48 value=\"{}\" placeholder=\"kosong = mode langsung, mis. https://rbrowse.nama.workers.dev\"></p>
 <p>Kunci akses (ACCESS_KEY yang Anda set di Worker)<br><input type=password name=key size=48 value=\"{}\"></p>
 <p><input type=checkbox name=render value=1{}> Selalu pakai Browser Rendering (JavaScript dijalankan di Cloudflare; lambat, jatah gratis 10 menit per hari)</p>
-<p class=kecil>Bila alamat server dikosongkan, Ruztpi Browser tetap bekerja sebagai peramban langsung tanpa JavaScript.</p>
+<p class=kecil>Bila alamat server dikosongkan, Ruztpi Browser tetap bekerja sebagai peramban langsung.</p>
+<h3>JavaScript ringan</h3>
+<p><input type=checkbox name=js value=1{}> Jalankan di semua situs (bawaan: mati, dinyalakan per situs lewat tombol JS)</p>
+<p class=kecil>Untuk menu, tab, formulir, dan isi yang diambil belakangan. Tanpa animasi, canvas, video, iklan, dan pelacak. Situs aplikasi besar tetap tidak jalan.</p>
 <h3>Tampilan</h3>
 <p><input type=checkbox name=images value=1{}> Muat gambar &nbsp; maksimal <input name=max_images size=4 value=\"{}\"> gambar per halaman</p>
 <p><input type=checkbox name=css value=1{}> Pakai CSS situs (warna, sembunyikan menu tersembunyi)</p>
@@ -103,6 +106,7 @@ fn settings(cfg: &Config, msg: Option<&str>) -> String {
         e(&cfg.proxy),
         e(&cfg.key),
         ck(cfg.render),
+        ck(cfg.js),
         ck(cfg.images),
         cfg.max_images,
         ck(cfg.css),
@@ -119,6 +123,7 @@ fn settings(cfg: &Config, msg: Option<&str>) -> String {
 pub fn apply_settings(cfg: &Config, body: &[u8]) -> Config {
     let mut c = cfg.clone();
     c.render = false;
+    c.js = false;
     c.images = false;
     c.css = false;
     for (k, v) in url::form_urlencoded::parse(body) {
@@ -127,6 +132,7 @@ pub fn apply_settings(cfg: &Config, body: &[u8]) -> Config {
             "proxy" => c.proxy = v,
             "key" => c.key = v,
             "render" => c.render = true,
+            "js" => c.js = true,
             "images" => c.images = true,
             "css" => c.css = true,
             "max_images" => c.max_images = v.parse().unwrap_or(40).min(500),
@@ -197,7 +203,7 @@ fn downloads(query: &str) -> String {
 fn about() -> String {
     format!(
         "<h1>Ruztpi Browser</h1><p>Versi {}</p><p>Peramban ringan untuk Raspberry Pi 1, ditulis dalam Rust. \
-         Tidak menjalankan JavaScript di perangkat.</p>",
+         JavaScript ringan memakai QuickJS-ng (lisensi MIT).</p>",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -221,16 +227,22 @@ fn help() -> String {
 <tr><td>Tab / Shift+Tab</td><td>Pindah antar-isian formulir</td></tr>
 <tr><td>Ctrl+D / Ctrl+I / Ctrl+H</td><td>Tambah Favorit / panel Favorit / panel Riwayat</td></tr>
 <tr><td>Ctrl+B / Ctrl+U</td><td>Atur Favorit / daftar unduhan</td></tr>
+<tr><td>Ctrl+Shift+J, tombol JS</td><td>Nyalakan/matikan JavaScript ringan di situs ini</td></tr>
 <tr><td>Ctrl+J</td><td>Muat ulang lewat Browser Rendering (butuh server proxy)</td></tr>
 <tr><td>Ctrl+= / Ctrl+- / Ctrl+0</td><td>Perbesar / perkecil / ukuran huruf bawaan</td></tr>
 <tr><td>Ctrl+, / F1</td><td>Pengaturan / bantuan ini</td></tr>
 <tr><td>Ctrl+Q</td><td>Keluar</td></tr>
 </table>
 <h3>Mode langsung dan mode proxy</h3>
-<p>Tanpa alamat server proxy, Ruztpi Browser mengambil halaman sendiri (HTTPS lewat rustls) dan menampilkannya tanpa
-JavaScript. Dengan alamat server, setiap halaman diambil oleh Cloudflare Worker milik Anda, dibuang skrip dan
+<p>Tanpa alamat server proxy, Ruztpi Browser mengambil halaman sendiri (HTTPS lewat rustls) dan menampilkannya.
+Dengan alamat server, setiap halaman diambil oleh Cloudflare Worker milik Anda, dibuang skrip dan
 elemen beratnya, gambar diperkecil bila bisa, lalu dikirim ke Pi. Ctrl+J memakai Browser Rendering Cloudflare
 untuk menjalankan JavaScript situs di server.</p>
+<h3>JavaScript ringan</h3>
+<p>Bawaannya mati. Tombol JS menyalakannya untuk situs yang sedang dibuka: klik, menu buka-tutup, formulir, dan isi yang
+diambil belakangan. Animasi, canvas, video, iklan, dan pelacak tidak dijalankan. Situs aplikasi besar seperti YouTube
+dan Gmail tetap tidak jalan. Skrip yang terlalu berat dihentikan. Situs yang JavaScript-nya menyala diambil langsung,
+tidak lewat server proxy.</p>
 <p>Bila server proxy tidak bisa dihubungi, halaman galat menyediakan tautan untuk membuka situs secara langsung.</p>"
         .into()
 }
