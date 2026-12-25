@@ -38,6 +38,34 @@ pub fn page(path: &str, query: &str, cfg: &Config, msg: Option<&str>) -> String 
     format!("<html><head><title>{title}</title>{STYLE}</head><body>{body}</body></html>")
 }
 
+/// Peringatan sertifikat. Tautan `about:percaya` hanya berlaku di halaman ini.
+pub fn bad_cert(i: &crate::cert::Issue, url: &url::Url) -> String {
+    let local = crate::net::is_local(url) && url.host_str().is_some_and(|h| i.site.starts_with(h.trim_matches(['[', ']'])));
+    let mut s = format!("<h1>Sertifikat {} tidak dipercaya</h1><p>{}</p>", e(&i.site), e(&i.reason));
+    s += &match &i.was {
+        Some(w) => format!(
+            "<div class=box><b>Sertifikatnya berbeda dari yang Anda setujui dulu.</b> Wajar bila perangkat baru direset atau diperbarui.
+            Bila tidak, jangan lanjut.<br>Sidik lama:<br><tt>{}</tt></div>",
+            e(w)
+        ),
+        None if local => "<div class=box>Ini alamat di jaringan lokal. Router dan perangkat rumah biasanya memang memakai sertifikat buatan
+            sendiri. Lanjutkan bila ini perangkat Anda dan jaringannya Anda percaya.</div>"
+            .into(),
+        None => "<div class=box><b>Ini situs internet, jadi peringatan ini tidak wajar.</b> Orang lain bisa membaca atau mengubah isi halaman.
+            Jangan memasukkan kata sandi.</div>"
+            .into(),
+    };
+    s += &format!(
+        "<p>Sidik SHA-256 sertifikat ini:<br><tt>{}</tt></p>
+        <p><a href=\"about:kembali\"><b>Kembali</b></a></p>
+        <p><a href=\"about:percaya\">Tetap lanjut dan percayai sertifikat ini</a></p>
+        <p class=kecil>Persetujuan hanya untuk {} dengan sertifikat ini, dan bisa dihapus di Pengaturan. Situs lain tetap diperiksa.</p>",
+        e(&i.print),
+        e(&i.site)
+    );
+    format!("<html><head><title>Sertifikat tidak dipercaya</title>{STYLE}</head><body>{s}</body></html>")
+}
+
 fn mode_box(cfg: &Config) -> String {
     match cfg.proxy_base() {
         None => "<div class=box><b>Server proxy: belum diisi (mode langsung).</b><br>
@@ -116,6 +144,15 @@ fn settings(cfg: &Config, msg: Option<&str>) -> String {
         e(&cfg.user_agent),
         e(&config::dir().display().to_string())
     );
+    let certs = crate::cert::accepted();
+    if !certs.is_empty() {
+        s += "<h3>Sertifikat yang Anda percayai</h3><table>";
+        for (site, print) in certs {
+            let q: String = url::form_urlencoded::Serializer::new(String::new()).append_pair("cabut", &site).finish();
+            s += &format!("<tr><td>{}<br><span class=kecil>{}</span></td><td><a href=\"about:settings?{}\">hapus</a></td></tr>", e(&site), e(&print), e(&q));
+        }
+        s += "</table>";
+    }
     s
 }
 

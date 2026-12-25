@@ -71,6 +71,15 @@ Keamanan: permintaan skrip mengikuti aturan asal yang sama dan CORS (permintaan 
 [QuickJS-ng](https://github.com/quickjs-ng/quickjs) 0.18 (C, lisensi MIT, disertakan di `vendor/quickjs`), sehingga
 membangun rbrowse butuh kompilator C.
 
+## Sertifikat buatan sendiri (router, NAS, perangkat rumah)
+
+Bila sertifikat HTTPS sebuah alamat tidak lolos pemeriksaan, rbrowse menampilkan peringatan berisi sebabnya dan sidik
+SHA-256 sertifikat, dengan pilihan **Kembali** atau **Tetap lanjut dan percayai sertifikat ini**. Persetujuan hanya
+berlaku untuk alamat, port, dan sertifikat itu persis, dicatat di `~/.config/rbrowse/cert-exceptions`, dan bisa dihapus
+di Pengaturan. Bila sertifikatnya berganti, peringatan muncul lagi beserta sidik lamanya. Pemeriksaan untuk situs lain
+tidak berubah. Perangkat lama yang hanya mendukung TLS 1.0/1.1, sertifikat X.509 v1, atau kunci RSA di bawah 2048 bit
+tetap tidak bisa dibuka lewat HTTPS.
+
 ## Instalasi di Pi (Alpine atau Raspberry Pi OS)
 
 ```sh
