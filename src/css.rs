@@ -59,8 +59,18 @@ struct Compound {
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
-    attrs: Vec<(String, Option<String>)>,
+    /// (nama, operator: 0 = ada, '=', '~', '|', '^', '$', '*', nilai)
+    attrs: Vec<(String, u8, String)>,
     nots: Vec<Compound>,
+    pos: Vec<Pos>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Pos {
+    First,
+    Last,
+    /// an + b
+    Nth(i32, i32),
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +101,24 @@ pub trait Elem {
     fn tag(&self, n: u32) -> &str;
     fn attr(&self, n: u32, name: &str) -> Option<&str>;
     fn parent_elem(&self, n: u32) -> Option<u32>;
+    /// (urutan mulai 1, jumlah) di antara elemen saudara. None = tidak dihitung: `:first-child` dianggap
+    /// cocok dan yang lain tidak, supaya gaya halaman statis tetap murah.
+    fn child_pos(&self, _n: u32) -> Option<(i32, i32)> {
+        None
+    }
+}
+
+/// Selektor untuk `querySelector` dan sejenisnya.
+pub struct Query(Vec<Selector>);
+
+impl Query {
+    /// None bila ada bagian yang tidak didukung.
+    pub fn parse(s: &str) -> Option<Query> {
+        split_top(s, b',').into_iter().map(|p| parse_selector(p.trim())).collect::<Option<Vec<_>>>().filter(|v| !v.is_empty()).map(Query)
+    }
+    pub fn matches<E: Elem>(&self, e: &E, n: u32) -> bool {
+        self.0.iter().any(|s| matches(e, n, s))
+    }
 }
 
 impl Sheet {
@@ -368,7 +396,7 @@ fn parse_selector(s: &str) -> Option<Selector> {
         if c == b'+' || c == b'~' {
             return None; // penghubung saudara tidak didukung: lewati aturan
         }
-        let mut comp = Compound { tag: None, id: None, classes: vec![], attrs: vec![], nots: vec![] };
+        let mut comp = Compound { tag: None, id: None, classes: vec![], attrs: vec![], nots: vec![], pos: vec![] };
         let mut any = false;
         while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' && b[i] != b'+' && b[i] != b'~' {
             match b[i] {
@@ -391,13 +419,12 @@ fn parse_selector(s: &str) -> Option<Selector> {
                     let end = s[i..].find(']')? + i;
                     let inner = &s[i + 1..end];
                     if let Some((k, v)) = inner.split_once('=') {
-                        if k.ends_with(['~', '|', '^', '$', '*']) {
-                            return None;
-                        }
+                        let op = k.as_bytes().last().copied().filter(|c| b"~|^$*".contains(c)).unwrap_or(b'=');
+                        let k = k.trim_end_matches(['~', '|', '^', '$', '*']);
                         let v = v.trim().trim_matches(['"', '\'']).to_string();
-                        comp.attrs.push((k.trim().to_ascii_lowercase(), Some(v)));
+                        comp.attrs.push((k.trim().to_ascii_lowercase(), op, v));
                     } else {
-                        comp.attrs.push((inner.trim().to_ascii_lowercase(), None));
+                        comp.attrs.push((inner.trim().to_ascii_lowercase(), 0, String::new()));
                     }
                     i = end + 1;
                 }
@@ -419,12 +446,23 @@ fn parse_selector(s: &str) -> Option<Selector> {
                     if let Some(inner) = ps.strip_prefix(":not(").and_then(|x| x.strip_suffix(')')) {
                         // :not() dengan satu selektor sederhana (tanpa penghubung).
                         let inner = inner.trim();
-                        if inner.contains([' ', '>', '+', '~', ',', ':']) {
+                        if inner.contains([' ', '>', '+', '~', ',', ':']) && inner != ":disabled" {
                             return None;
                         }
                         let sel = parse_selector(inner)?;
                         comp.nots.push(sel.parts.into_iter().next()?.0);
-                    } else if !matches!(ps, ":link" | ":visited" | ":root" | ":first-child" | ":is(*)" | ":where(*)") {
+                    } else if ps == ":disabled" {
+                        comp.attrs.push(("disabled".into(), 0, String::new()));
+                    } else if ps == ":first-child" {
+                        comp.pos.push(Pos::First);
+                    } else if ps == ":last-child" {
+                        comp.pos.push(Pos::Last);
+                    } else if ps == ":only-child" {
+                        comp.pos.extend([Pos::Last, Pos::First]);
+                    } else if let Some(x) = ps.strip_prefix(":nth-child(").and_then(|x| x.strip_suffix(')')) {
+                        let (a, b) = parse_nth(x)?;
+                        comp.pos.push(Pos::Nth(a, b));
+                    } else if !matches!(ps, ":link" | ":visited" | ":root" | ":is(*)" | ":where(*)") {
                         return None;
                     }
                 }
@@ -461,6 +499,23 @@ fn parse_selector(s: &str) -> Option<Selector> {
     Some(Selector { parts, spec })
 }
 
+/// `odd`, `even`, `3`, `2n+1`, `-n+4`.
+fn parse_nth(s: &str) -> Option<(i32, i32)> {
+    let s: String = s.to_ascii_lowercase().split_whitespace().collect();
+    match s.as_str() {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    let Some((a, b)) = s.split_once('n') else { return s.parse().ok().map(|b| (0, b)) };
+    let a = match a {
+        "" | "+" => 1,
+        "-" => -1,
+        a => a.parse().ok()?,
+    };
+    Some((a, if b.is_empty() { 0 } else { b.parse().ok()? }))
+}
+
 fn is_ident(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c >= 0x80 || c == b'\\'
 }
@@ -482,11 +537,34 @@ fn comp_match<E: Elem>(e: &E, n: u32, c: &Compound) -> bool {
             return false;
         }
     }
-    for (k, v) in &c.attrs {
-        match (e.attr(n, k), v) {
-            (None, _) => return false,
-            (Some(a), Some(v)) if a != v => return false,
-            _ => {}
+    for (k, op, v) in &c.attrs {
+        let Some(a) = e.attr(n, k) else { return false };
+        let v = v.as_str();
+        let ok = match op {
+            0 => true,
+            b'~' => a.split_ascii_whitespace().any(|x| x == v),
+            b'|' => a.strip_prefix(v).is_some_and(|r| r.is_empty() || r.starts_with('-')),
+            b'^' => !v.is_empty() && a.starts_with(v),
+            b'$' => !v.is_empty() && a.ends_with(v),
+            b'*' => !v.is_empty() && a.contains(v),
+            _ => a == v,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    if !c.pos.is_empty() {
+        let at = e.child_pos(n);
+        let ok = c.pos.iter().all(|p| match (p, at) {
+            (Pos::First, None) => true,
+            (_, None) => false,
+            (Pos::First, Some((i, _))) => i == 1,
+            (Pos::Last, Some((i, n))) => i == n,
+            (Pos::Nth(0, b), Some((i, _))) => i == *b,
+            (Pos::Nth(a, b), Some((i, _))) => (i - b) % a == 0 && (i - b) / a >= 0,
+        });
+        if !ok {
+            return false;
         }
     }
     !c.nots.iter().any(|x| comp_match(e, n, x))

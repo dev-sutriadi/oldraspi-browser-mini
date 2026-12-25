@@ -1,9 +1,10 @@
 # Ruztpi Browser (`rbrowse`)
 
 Peramban web dalam Rust untuk Pi 1 (ARMv6, 256–512 MB RAM, tanpa GPU). X11 murni (x11rb), render CPU,
-font DejaVu dibaca saat jalan (ab_glyph), TLS lewat rustls + ring. Satu biner statis ±2,8 MB, tanpa GTK/Qt.
-Tidak menjalankan JavaScript di Pi; untuk situs berat ada **proxy Cloudflare Worker** opsional yang Anda pasang sendiri
-di akun Cloudflare gratis.
+font DejaVu dibaca saat jalan (ab_glyph), TLS lewat rustls + ring. Satu biner statis ±3,9 MB, tanpa GTK/Qt.
+**JavaScript ringan** (percobaan, bawaan mati) bisa dinyalakan per situs untuk hal dasar: klik, menu buka-tutup,
+formulir, dan isi yang diambil belakangan. Ini bukan peramban modern penuh; untuk situs berat ada **proxy Cloudflare
+Worker** opsional yang Anda pasang sendiri di akun Cloudflare gratis.
 
 Tampilannya mengikuti peramban klasik (ala Internet Explorer lama) dengan palet Ruztpi: bilah menu, bilah alat
 berikon, bilah alamat, dan bilah status.
@@ -26,6 +27,7 @@ Fitur:
   kirim GET dan POST
 - Tab, bilah alamat (alamat atau kata kunci pencarian), mundur/maju dengan posisi gulir, muat ulang/hentikan,
   cari di halaman, perbesar/perkecil, Favorit, riwayat, unduhan berkas ke `~/Unduhan` atau `~/Downloads`
+- **JavaScript ringan** per situs (tombol JS), lihat [di bawah](#javascript-ringan-percobaan)
 - Kue (cookie) di memori, salin/tempel alamat lewat papan klip X11
 - Layar 16 bpp (bawaan Pi 1), 24, dan 32 bpp; hanya baris layar yang berubah yang dikirim ke server X
 
@@ -35,13 +37,39 @@ Di **Pengaturan** (menu Alat atau Ctrl+,) ada isian **Alamat server** dan **Kunc
 
 | Alamat server | Yang terjadi |
 |---|---|
-| Kosong (bawaan) | **Mode langsung.** rbrowse mengambil halaman sendiri dari internet (HTTPS di Pi), memakai CSS dasar, gambar, dan formulir, tanpa JavaScript. Bilah status menulis `Langsung`. Bila halaman tampak butuh JavaScript (isinya hampir kosong atau ada pesan "enable JavaScript"), muncul bilah kuning yang menjelaskan hal itu dan membuka Pengaturan bila diklik. Beranda `about:start` juga menjelaskan mode ini dan cara mengisi alamat server. Tombol JS (Ctrl+J) membuka Pengaturan. |
+| Kosong (bawaan) | **Mode langsung.** rbrowse mengambil halaman sendiri dari internet (HTTPS di Pi), memakai CSS dasar, gambar, dan formulir. JavaScript mati kecuali Anda menyalakannya. Bilah status menulis `Langsung` atau `Langsung+JS`. Bila halaman tampak butuh JavaScript (isinya hampir kosong atau ada pesan "enable JavaScript"), muncul bilah kuning; klik untuk menyalakan JavaScript ringan di situs itu. Beranda `about:start` juga menjelaskan mode ini dan cara mengisi alamat server. Ctrl+J (Browser Rendering) membuka Pengaturan. |
 | Diisi | **Mode proxy.** Setiap halaman, CSS, dan gambar diambil oleh Worker Anda: skrip, iframe, SVG, dan elemen berat dibuang, gambar lazy-load diperbaiki, gambar diperkecil bila Cloudflare Images diaktifkan. Bilah status menulis `Proxy`. Ctrl+J atau klik bilah kuning memuat ulang lewat **Browser Run** (JavaScript dijalankan di Cloudflare), status `Proxy+JS`. |
 | Diisi tetapi Worker mati/kunci salah | Halaman galat menjelaskan sebabnya dengan tautan **Buka langsung tanpa proxy** dan **Pengaturan proxy**. Menu Alat juga punya "Buka langsung tanpa proxy". |
 
 Situs yang cocok di mode langsung: Wikipedia, situs berita, forum, dokumentasi, PyPI, mesin pencari versi ringan
 (bawaan: DuckDuckGo Lite). Situs aplikasi (mis. crates.io, sebagian toko daring dan media sosial) kosong tanpa
-JavaScript; untuk itu pakai mode render lewat Worker.
+JavaScript, dan umumnya terlalu berat untuk JavaScript ringan; untuk itu pakai mode render lewat Worker.
+
+## JavaScript ringan (percobaan)
+
+Bawaannya **mati**. Tombol **JS** di bilah alat atau Ctrl+Shift+J menyalakan dan mematikannya untuk situs yang sedang
+dibuka (dicatat di `~/.config/rbrowse/js-sites`). Di Pengaturan ada pilihan untuk semua situs. Halaman statis tampil
+dulu, skrip menyusul di utas terpisah, jadi halaman tetap bisa dibaca dan digulir selama skrip bekerja. Situs yang
+JavaScript-nya menyala selalu diambil langsung, tidak lewat proxy, karena Worker membuang skrip.
+
+| Jalan | Sengaja tidak ada |
+|---|---|
+| Klik, menu dan panel buka-tutup, tab, `<details>` | Animasi dan transisi (langsung ke keadaan akhir) |
+| Mengisi, memeriksa, dan mengirim formulir | Canvas, WebGL, video, audio, WebSocket, Worker |
+| `fetch`/XHR dan mengganti isi halaman | Efek gulir; `getBoundingClientRect` dan sejenisnya hanya perkiraan |
+| `localStorage` (di memori), kue, pewaktu | Skrip iklan dan pelacak yang dikenal, modul ES (`type=module`) |
+
+Pustaka yang diuji: jQuery 3.7, Bootstrap 5.3 (collapse, dropdown), Alpine.js 3.14, Vue 3.4, htmx 1.9. YouTube, Gmail,
+Facebook, dan aplikasi web besar lain tidak akan jalan.
+
+Batas per halaman: 24 MB memori skrip, 6 detik per skrip, 20 detik saat memuat, 4 detik per klik; skrip maksimal
+512 KB per berkas, 1 MB total, 30 berkas; `setInterval` paling cepat 1 detik. Skrip yang dua kali melewati batas waktu
+dimatikan dan halaman kembali ke bentuk tanpa JavaScript.
+
+Keamanan: permintaan skrip mengikuti aturan asal yang sama dan CORS (permintaan yang butuh *preflight* ditolak), kue
+`HttpOnly` tidak terlihat, dan halaman publik tidak bisa menghubungi alamat jaringan lokal. Mesinnya
+[QuickJS-ng](https://github.com/quickjs-ng/quickjs) 0.18 (C, lisensi MIT, disertakan di `vendor/quickjs`), sehingga
+membangun rbrowse butuh kompilator C.
 
 ## Instalasi di Pi (Alpine atau Raspberry Pi OS)
 
@@ -136,6 +164,7 @@ Keamanan Worker:
 | F9 | Mode baca |
 | Ctrl+D / Ctrl+I / Ctrl+H | Tambah ke Favorit / panel Favorit / panel Riwayat |
 | Ctrl+B / Ctrl+U | Atur Favorit / daftar unduhan |
+| Ctrl+Shift+J | Nyalakan/matikan JavaScript ringan di situs ini |
 | Ctrl+J | Muat ulang lewat Browser Run (butuh proxy) |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Perbesar / perkecil / normal |
 | Ctrl+, / F1 | Pengaturan / bantuan |
@@ -158,6 +187,20 @@ langsung keluar) 8,8 MB. RSS QEMU memuat cache terjemahan TCG, jadi angka ini ba
 Versi 0.3.0 (diukur 24 Desember 2026, cara yang sama): biner 2,9 MB; halaman artikel uji dengan panel Favorit,
 mode baca, dan menu terbuka 26 MB RSS (termasuk QEMU).
 
+Versi 0.4.0 (diukur 25 Desember 2026): biner 3,9 MB. JavaScript mati dibandingkan dengan nyala:
+
+| Halaman | RAM native x86_64, mati → nyala | CPU total di QEMU ARM1176, mati → nyala | Skrip siap di QEMU |
+|---|---|---|---|
+| Tanpa skrip | 12,3 → 12,4 MB | 0,22 → 0,23 dtk | - |
+| Uji jQuery | 12,4 → 15,2 MB | 0,25 → 0,59 dtk | 0,31 dtk |
+| Uji Vue 3 | 12,3 → 16,2 MB | 0,23 → 0,66 dtk | 0,42 dtk |
+| hex.pm/packages/phoenix | 16,8 → 22,7 MB | 0,63 → 1,20 dtk | 0,69 dtk |
+| pub.dev/packages/http | 16,3 → 23,5 MB | 0,59 → 1,45 dtk | 0,80 dtk |
+| pypi.org/project/requests | 21,6 → 39,2 MB | 1,22 → 4,12 dtk | 2,95 dtk |
+
+Satu kali ukur per baris (satuan RAM: 1 MB = 1.000 KB). Beberapa skrip pihak ketiga di situs sungguhan terblokir oleh
+jaringan tempat uji. Waktu di QEMU bukan waktu Pi 1; anggap Pi asli lebih lambat sampai diukur.
+
 TLS rustls + ring berjalan di emulator ARM1176 (jabat tangan dan unduhan HTTPS ke GitHub dan PyPI). Biner memang
 berisi instruksi NEON/ARMv7 milik ring (SHA, AES) dan musl (`dmb`), tetapi keduanya hanya dipanggil setelah
 pemeriksaan kemampuan CPU saat jalan, jadi tidak tersentuh di ARMv6.
@@ -168,7 +211,7 @@ Kecepatan di emulator tidak mewakili Pi asli; pengukuran di Pi asli belum dilaku
 
 ## Keterbatasan
 
-- Tanpa JavaScript di Pi (pakai mode render lewat Worker untuk situs yang membutuhkannya)
+- JavaScript hanya untuk hal dasar (lihat di atas); situs aplikasi butuh mode render lewat Worker
 - Tanpa float, flex, grid, posisi absolut, lebar/tinggi CSS, margin/padding CSS (memakai jarak bawaan),
   font web, SVG, AVIF, video/audio (tampil sebagai tautan), animasi GIF (bingkai pertama saja)
 - Satu keluarga font (DejaVu Sans/Mono); karakter yang tidak ada (mis. CJK, emoji) tampil sebagai kotak

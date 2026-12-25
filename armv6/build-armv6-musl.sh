@@ -7,7 +7,7 @@
 set -eu
 export CARGO_TARGET_ARM_UNKNOWN_LINUX_MUSLEABIHF_LINKER=arm-linux-gnueabihf-gcc
 export CARGO_TARGET_ARM_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-cpu=arm1176jzf-s -C target-feature=+crt-static -C link-self-contained=yes -C link-arg=-march=armv6 -C link-arg=-marm -C link-arg=-mfpu=vfp -C link-arg=-mfloat-abi=hard"
-export CFLAGS_arm_unknown_linux_musleabihf="-march=armv6 -marm -mfpu=vfp -mfloat-abi=hard"
+export CFLAGS_arm_unknown_linux_musleabihf="-march=armv6 -marm -mfpu=vfp -mfloat-abi=hard -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -U_TIME_BITS -U_FILE_OFFSET_BITS"
 export CC_arm_unknown_linux_musleabihf=arm-linux-gnueabihf-gcc
 export CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 cargo build --locked --release --target arm-unknown-linux-musleabihf "$@"

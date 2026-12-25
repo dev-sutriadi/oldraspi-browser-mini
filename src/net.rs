@@ -3,8 +3,9 @@
 
 use crate::config::Config;
 use crate::dom::{self, BuildOpts, Doc};
+use crate::js;
 use crate::gfx::{Image, rgb565};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -45,13 +46,15 @@ pub struct PageData {
     pub url: Url,
     pub via: Via,
     pub status: u16,
-    pub note: Option<String>,
+    /// Bahan untuk menjalankan JavaScript, bila dinyalakan untuk situs ini.
+    pub js: Option<Box<js::Boot>>,
 }
 
 pub enum Payload {
     Page(Box<PageData>),
     Image(u32, Result<Image, String>),
     Failed(String),
+    Js(js::Out),
     /// (lokasi berkas, buka di penampil gambar)
     Saved(Result<String, String>, bool),
 }
@@ -159,6 +162,8 @@ struct Cookie {
     name: String,
     value: String,
     secure: bool,
+    /// Tidak boleh dilihat atau diganti skrip.
+    http_only: bool,
 }
 
 fn jar() -> &'static Mutex<Vec<Cookie>> {
@@ -167,6 +172,15 @@ fn jar() -> &'static Mutex<Vec<Cookie>> {
 }
 
 pub fn store_cookie(url: &Url, set: &str) {
+    put_cookie(url, set, false);
+}
+
+/// `document.cookie = ...`: tidak bisa membuat atau menimpa kue HttpOnly.
+pub fn store_script_cookie(url: &Url, set: &str) {
+    put_cookie(url, set, true);
+}
+
+fn put_cookie(url: &Url, set: &str, script: bool) {
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
     let mut parts = set.split(';');
     let Some((name, value)) = parts.next().and_then(|nv| nv.split_once('=')) else { return };
@@ -177,6 +191,7 @@ pub fn store_cookie(url: &Url, set: &str) {
         name: name.trim().to_string(),
         value: value.trim().to_string(),
         secure: false,
+        http_only: false,
     };
     let mut expired = false;
     for a in parts {
@@ -193,12 +208,16 @@ pub fn store_cookie(url: &Url, set: &str) {
             }
             "path" => c.path = v.trim().to_string(),
             "secure" => c.secure = true,
+            "httponly" => c.http_only = true,
             "max-age" => expired |= v.trim().parse::<i64>().is_ok_and(|n| n <= 0),
             "expires" => expired |= v.contains("1970"),
             _ => {}
         }
     }
     let mut j = jar().lock().unwrap();
+    if script && (c.http_only || j.iter().any(|o| o.http_only && o.domain == c.domain && o.path == c.path && o.name == c.name)) {
+        return;
+    }
     j.retain(|o| !(o.domain == c.domain && o.path == c.path && o.name == c.name));
     if !expired {
         j.push(c);
@@ -209,6 +228,15 @@ pub fn store_cookie(url: &Url, set: &str) {
 }
 
 pub fn cookie_header(url: &Url) -> Option<String> {
+    cookies_for(url, false)
+}
+
+/// Isi `document.cookie`.
+pub fn script_cookies(url: &Url) -> String {
+    cookies_for(url, true).unwrap_or_default()
+}
+
+fn cookies_for(url: &Url, script: bool) -> Option<String> {
     let host = url.host_str()?.to_ascii_lowercase();
     let path = url.path();
     let https = url.scheme() == "https";
@@ -216,7 +244,7 @@ pub fn cookie_header(url: &Url) -> Option<String> {
     let v: Vec<String> = j
         .iter()
         .filter(|c| if c.host_only { host == c.domain } else { host == c.domain || host.ends_with(&format!(".{}", c.domain)) })
-        .filter(|c| path.starts_with(&c.path) && (!c.secure || https))
+        .filter(|c| path.starts_with(&c.path) && (!c.secure || https) && !(script && c.http_only))
         .map(|c| format!("{}={}", c.name, c.value))
         .collect();
     (!v.is_empty()).then(|| v.join("; "))
@@ -381,6 +409,157 @@ fn net_err(u: &Url, e: ureq::Error) -> String {
     }
 }
 
+// ---------- Permintaan dari JavaScript ----------
+
+pub struct JsReply {
+    pub status: u16,
+    pub url: String,
+    pub headers: String,
+    pub body: String,
+}
+
+const JS_BODY_LIMIT: u64 = 2 << 20;
+
+/// Alamat jaringan lokal: halaman internet tidak boleh menyuruh rbrowse menghubunginya.
+fn is_local(u: &Url) -> bool {
+    match u.host() {
+        Some(url::Host::Ipv4(a)) => a.is_private() || a.is_loopback() || a.is_link_local() || a.is_unspecified(),
+        Some(url::Host::Ipv6(a)) => a.is_loopback() || a.is_unspecified() || (a.segments()[0] & 0xfe00) == 0xfc00 || (a.segments()[0] & 0xffc0) == 0xfe80,
+        Some(url::Host::Domain(d)) => d == "localhost" || d.ends_with(".localhost") || d.ends_with(".local") || d.ends_with(".lan") || !d.contains('.'),
+        None => true,
+    }
+}
+
+fn js_allowed(page: &Url, u: &Url) -> Result<(), String> {
+    if !matches!(u.scheme(), "http" | "https") {
+        return Err(format!("skema {} tidak didukung", u.scheme()));
+    }
+    if page.scheme() == "https" && u.scheme() == "http" {
+        return Err("halaman https tidak boleh memuat http".into());
+    }
+    if u.origin() != page.origin() && is_local(u) && !is_local(page) {
+        return Err("alamat jaringan lokal ditolak".into());
+    }
+    Ok(())
+}
+
+/// Satu permintaan dari skrip, dengan pengalihan. Kue hanya dikirim ke asal yang sama dengan halaman.
+fn js_request(cfg: &Config, page: &Url, url: &Url, method: &str, headers: &[(&str, &str)], body: Option<&str>) -> Result<(Url, ureq::http::Response<ureq::Body>), String> {
+    let (mut cur, mut method, mut body) = (url.clone(), method.to_string(), body);
+    for _ in 0..6 {
+        js_allowed(page, &cur)?;
+        let same = cur.origin() == page.origin();
+        let mut r = ureq::http::Request::builder().method(method.as_str()).uri(cur.as_str()).header("User-Agent", &cfg.user_agent).header("Referer", page.origin().ascii_serialization());
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        if !same || method != "GET" {
+            r = r.header("Origin", page.origin().ascii_serialization());
+        }
+        if let Some(c) = cookie_header(&cur).filter(|_| same) {
+            r = r.header("Cookie", c);
+        }
+        let bad = |e: ureq::http::Error| format!("permintaan tidak sah: {e}");
+        let res = if matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
+            agent().run(r.body(body.unwrap_or("").as_bytes()).map_err(bad)?)
+        } else {
+            agent().run(r.body(()).map_err(bad)?)
+        }
+        .map_err(|e| net_err(&cur, e))?;
+        if same {
+            for v in res.headers().get_all("set-cookie") {
+                if let Ok(s) = v.to_str() {
+                    store_cookie(&cur, s);
+                }
+            }
+        }
+        let st = res.status().as_u16();
+        if matches!(st, 301 | 302 | 303 | 307 | 308) {
+            if let Some(next) = res.headers().get("location").and_then(|v| v.to_str().ok()).and_then(|l| cur.join(l).ok()) {
+                if st == 303 || st < 303 && method == "POST" {
+                    (method, body) = ("GET".into(), None);
+                }
+                cur = next;
+                continue;
+            }
+        }
+        return Ok((cur, res));
+    }
+    Err("terlalu banyak pengalihan".into())
+}
+
+/// Isi berkas skrip.
+pub fn script_text(cfg: &Config, page: &Url, u: &Url, limit: u64) -> Result<String, String> {
+    if u.scheme() == "file" && page.scheme() == "file" {
+        let p = u.to_file_path().map_err(|_| "jalur berkas tidak sah")?;
+        return std::fs::read(p).map(|b| decode_text(&b, "")).map_err(|e| e.to_string());
+    }
+    let (_, mut res) = js_request(cfg, page, u, "GET", &[("Accept", "*/*")], None)?;
+    if !res.status().is_success() {
+        return Err(format!("HTTP {}", res.status().as_u16()));
+    }
+    let ct = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    if ct.contains("text/html") {
+        return Err("jawaban HTML, bukan skrip".into());
+    }
+    let b = res.body_mut().with_config().limit(limit).read_to_vec().map_err(|_| "skrip terlalu besar atau terputus")?;
+    Ok(decode_text(&b, &ct))
+}
+
+/// `fetch()`/XMLHttpRequest. `spec`: metode, alamat, lalu header, satu per baris.
+/// Lintas asal hanya permintaan sederhana, dan jawabannya hanya bisa dibaca bila server mengizinkan (CORS).
+pub fn js_fetch(cfg: &Config, page: &Url, spec: &str, body: Option<&str>) -> Result<JsReply, String> {
+    let mut l = spec.lines();
+    let method = l.next().unwrap_or("GET");
+    let url = Url::parse(l.next().unwrap_or("")).map_err(|e| e.to_string())?;
+    if !matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS") {
+        return Err("metode tidak didukung".into());
+    }
+    if crate::js::blocked(&url) {
+        return Err("diblokir (iklan atau pelacak)".into());
+    }
+    let mut hd: Vec<(&str, &str)> = Vec::new();
+    for (k, v) in l.filter_map(|h| h.split_once(": ")) {
+        // Nama yang hanya boleh diisi peramban.
+        let banned = matches!(k, "host" | "cookie" | "origin" | "referer" | "user-agent" | "content-length" | "connection" | "transfer-encoding" | "te" | "upgrade" | "accept-encoding" | "via")
+            || k.starts_with("sec-")
+            || k.starts_with("proxy-")
+            || k.starts_with("access-control-");
+        if !banned {
+            hd.push((k, v));
+        }
+    }
+    let simple = |k: &str, v: &str| match k {
+        "accept" | "accept-language" | "content-language" => true,
+        "content-type" => ["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"].iter().any(|t| v.to_ascii_lowercase().starts_with(t)),
+        _ => false,
+    };
+    if url.origin() != page.origin() && (!matches!(method, "GET" | "HEAD" | "POST") || hd.iter().any(|(k, v)| !simple(k, v))) {
+        return Err("permintaan lintas asal yang butuh preflight tidak didukung".into());
+    }
+    let (end, mut res) = js_request(cfg, page, &url, method, &hd, body)?;
+    let cross = end.origin() != page.origin() || url.origin() != page.origin();
+    if cross {
+        let allow = res.headers().get("access-control-allow-origin").and_then(|v| v.to_str().ok()).unwrap_or("");
+        if allow != "*" && allow != page.origin().ascii_serialization() {
+            return Err("ditolak CORS".into());
+        }
+    }
+    let mut headers = String::new();
+    for (k, v) in res.headers() {
+        let k = k.as_str();
+        if k == "set-cookie" || cross && !matches!(k, "cache-control" | "content-language" | "content-type" | "expires" | "last-modified" | "pragma") {
+            continue;
+        }
+        if let Ok(v) = v.to_str() {
+            headers.push_str(&format!("{k}: {v}\n"));
+        }
+    }
+    let ct = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let b = res.body_mut().with_config().limit(JS_BODY_LIMIT).read_to_vec().map_err(|e| format!("jawaban terlalu besar atau terputus: {e}"))?;
+    Ok(JsReply { status: res.status().as_u16(), url: end.to_string(), headers, body: decode_text(&b, &ct) })
+}
+
 // ---------- Penanganan permintaan ----------
 
 fn handle(req: &Req) -> Payload {
@@ -404,6 +583,9 @@ pub fn html_escape(s: &str) -> String {
 fn load_page(req: &Req, post: Option<&(Vec<u8>, String)>, render: bool, force_direct: bool) -> Result<PageData, String> {
     let url = &req.url;
     let render = render && req.cfg.proxy_base().is_some() && !force_direct;
+    // Worker membuang skrip, jadi situs dengan JavaScript ringan diambil langsung.
+    let run_js = !render && req.cfg.js_on(url);
+    let force_direct = force_direct || run_js;
     let mut f = fetch(req, url, post, false, render, force_direct)?;
     let ct = f.ctype.to_ascii_lowercase();
     let mime = ct.split(';').next().unwrap_or("").trim().to_string();
@@ -414,7 +596,7 @@ fn load_page(req: &Req, post: Option<&(Vec<u8>, String)>, render: bool, force_di
     if !attach && mime.starts_with("image/") && !mime.contains("svg") {
         let html = format!("<title>{0}</title><body style='text-align:center'><img src=\"{0}\">", html_escape(f.url.as_str()));
         let doc = dom::build(&html, &f.url, &opts, |_| None);
-        return Ok(PageData { doc, url: f.url, via: f.via, status: f.status, note: None });
+        return Ok(PageData { doc, url: f.url, via: f.via, status: f.status, js: None });
     }
     if attach || !(is_html || is_text) {
         let path = download(&mut f)?;
@@ -424,7 +606,7 @@ fn load_page(req: &Req, post: Option<&(Vec<u8>, String)>, render: bool, force_di
             u = html_escape(f.url.as_str())
         );
         let doc = dom::build(&html, &f.url, &opts, |_| None);
-        return Ok(PageData { doc, url: f.url, via: f.via, status: f.status, note: Some(format!("Diunduh ke {path}")) });
+        return Ok(PageData { doc, url: f.url, via: f.via, status: f.status, js: None });
     }
     let bytes = f.body.with_config().limit(HTML_LIMIT).read_to_vec().map_err(|e| format!("Gagal membaca halaman: {e}"))?;
     let text = decode_text(&bytes, &ct);
@@ -432,6 +614,8 @@ fn load_page(req: &Req, post: Option<&(Vec<u8>, String)>, render: bool, force_di
     let html = if is_html { text } else { format!("<pre>{}</pre>", html_escape(&text)) };
     let via = f.via;
     let final_url = f.url.clone();
+    let run_js = is_html && !render && req.cfg.js_on(&final_url);
+    let mut css = HashMap::new();
     let doc = dom::build(&html, &final_url, &opts, |u| {
         let r = fetch(req, u, None, false, false, force_direct).ok()?;
         if !(200..300).contains(&r.status) {
@@ -439,9 +623,20 @@ fn load_page(req: &Req, post: Option<&(Vec<u8>, String)>, render: bool, force_di
         }
         let mut b = r.body;
         let v = b.with_config().limit(600_000).read_to_vec().ok()?;
-        Some(decode_text(&v, &r.ctype))
+        let text = decode_text(&v, &r.ctype);
+        if run_js {
+            css.insert(u.clone(), text.clone());
+        }
+        Some(text)
     });
-    Ok(PageData { doc, url: final_url, via, status: f.status, note: None })
+    let js = (run_js && has_script(&html)).then(|| Box::new(js::Boot { html, css, width: req.width }));
+    Ok(PageData { doc, url: final_url, via, status: f.status, js })
+}
+
+/// Halaman tanpa skrip sama sekali tidak perlu mesin JavaScript.
+pub fn has_script(html: &str) -> bool {
+    let b = html.as_bytes();
+    b.windows(7).any(|w| w.eq_ignore_ascii_case(b"<script")) || b.windows(9).any(|w| w.eq_ignore_ascii_case(b" onclick="))
 }
 
 /// Teks UTF-8 dari byte, mengenali windows-1252/latin-1 dari header atau <meta charset>.
@@ -736,6 +931,24 @@ mod tests {
         assert_eq!(cookie_header(&Url::parse("https://contoh.id/").unwrap()).as_deref(), Some("sid=123"));
         assert_eq!(cookie_header(&Url::parse("http://contoh.id/").unwrap()), None);
         assert_eq!(cookie_header(&Url::parse("https://jahat.com/").unwrap()), None);
+        // Kue HttpOnly tidak terlihat dan tidak bisa ditimpa skrip.
+        let w = Url::parse("https://kue.id/").unwrap();
+        store_cookie(&w, "sesi=rahasia; HttpOnly");
+        store_script_cookie(&w, "sesi=palsu");
+        store_script_cookie(&w, "tema=gelap");
+        assert_eq!(cookie_header(&w).as_deref(), Some("sesi=rahasia; tema=gelap"));
+        assert_eq!(script_cookies(&w), "tema=gelap");
+    }
+
+    #[test]
+    fn js_jaringan_lokal() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert!(js_allowed(&u("https://a.id/"), &u("https://b.id/x")).is_ok());
+        assert!(js_allowed(&u("https://a.id/"), &u("http://b.id/x")).is_err());
+        for t in ["http://192.168.1.1/", "http://localhost/", "http://127.0.0.1:80/", "http://[::1]/", "http://router.lan/", "file:///etc/passwd"] {
+            assert!(js_allowed(&u("http://a.id/"), &u(t)).is_err(), "{t}");
+        }
+        assert!(js_allowed(&u("http://192.168.1.2/"), &u("http://192.168.1.2/api")).is_ok());
     }
 
     #[test]
