@@ -6,7 +6,8 @@ dalamnya (`<style>` dan atribut `style`), menatanya, dan menggambarnya ke kanvas
 - Tidak ada kode jaringan, X11, atau JavaScript di pustaka ini. CSS luar tidak dimuat, `<script>` diabaikan.
 - Gambar `data:` langsung tampil. Gambar lain (`cid:`, `https:`) tampil sebagai teks alt sampai aplikasi mengisinya.
 - Font DejaVu dibaca dari sistem (`font-dejavu` di Alpine), atau dari folder di `RUZTPI_FONT_DIR`.
-- CSS dan tata letaknya sederhana, sama seperti rbrowse: tanpa float, flex, grid, dan margin CSS.
+- CSS dan tata letaknya sederhana, sama seperti rbrowse: tanpa float, grid, dan border.
+  Margin, padding, `max-width`, dan baris flex sederhana didukung.
 
 ```toml
 ruztpi-html = { git = "https://github.com/dev-sutriadi/oldraspi-browser-mini", rev = "..." }
