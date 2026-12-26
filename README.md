@@ -29,6 +29,8 @@ Fitur:
 - Cache CSS dan gambar di `~/.cache/rbrowse` (paling banyak 32 MB). Hanya jawaban dengan `Cache-Control:
   max-age` dan tanpa kue yang disimpan; F5 mengambil ulang, **Bersihkan riwayat** ikut menghapusnya, dan bisa
   dimatikan di Pengaturan
+- Opsi **Muat gambar bila diminta** (menu Tampilan atau Pengaturan): gambar tidak diunduh sampai Anda klik
+  kanan pada kotaknya lalu pilih **Muat gambar ini** atau **Muat semua gambar**
 - Gulir menggeser gambar yang sudah tampil, sehingga hanya bagian baru yang dikirim ke server X
 - Formulir: teks, sandi, area teks, kotak centang, radio, pilihan (`<select>` dengan daftar gulir), tombol;
   kirim GET dan POST

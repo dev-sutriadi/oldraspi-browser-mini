@@ -59,6 +59,9 @@ pub enum Cmd {
     Copy(String),
     Save(String),
     ViewImage(String),
+    /// Muat satu gambar (indeks) atau semua gambar di halaman.
+    LoadImage(Option<u32>),
+    ToggleLazyImages,
 }
 
 // ---------- Bingkai timbul ----------
