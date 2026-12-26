@@ -1,6 +1,7 @@
 //! rbrowse: peramban ringan untuk Raspberry Pi 1. X11 murni (x11rb), render CPU, JavaScript ringan opsional.
 //! Bisa memakai Cloudflare Worker sebagai proxy perampingan (alamat diisi di Pengaturan; kosong = mode langsung).
 
+mod cache;
 mod cert;
 mod chrome;
 mod config;
@@ -37,6 +38,8 @@ const INFO_H: i32 = 22;
 const SCROLL_W: i32 = 12;
 const UI_SIZE: u16 = 13;
 const IMG_BUDGET: usize = 14 << 20;
+/// Batas gambar terdekode di semua tab; di atas ini gambar tab yang paling lama tidak dilihat dilepas.
+const IMG_ALL_TABS: usize = 24 << 20;
 const STATUS_H: i32 = chrome::STATUS_H;
 /// Tepi kiri dan lebar tombol "Buka" di kanan bilah alamat.
 const ADDR_X: i32 = 54;
@@ -71,6 +74,8 @@ struct Page {
     scroll: i32,
     focus: Option<u32>,
     img_bytes: usize,
+    /// Gambar dilepas karena tab lama tidak dilihat; diminta lagi saat tab dibuka.
+    released: bool,
     info: Option<(String, InfoAction)>,
     find_hit: Option<usize>,
     /// JavaScript ringan, bila jalan di halaman ini.
@@ -278,6 +283,63 @@ impl App {
         }
     }
 
+    /// Minta gambar yang belum ada di memori untuk tab ke-i.
+    fn request_images(&mut self, i: usize) {
+        let width = self.page_w();
+        let max_w = (width - 24).max(32) as u32;
+        let cfg = self.cfg.clone();
+        let t = &mut self.tabs[i];
+        let Some(page) = t.page.as_ref() else { return };
+        let gen = t.gen.load(Ordering::Relaxed);
+        let mut n = 0;
+        for (k, (slot, r)) in page.imgs.iter().zip(&page.doc.images).enumerate() {
+            if !slot.info.show || slot.data.is_some() {
+                continue;
+            }
+            n += 1;
+            self.net.submit(Req {
+                tab: t.id,
+                gen,
+                cur_gen: t.gen.clone(),
+                url: r.url.clone(),
+                kind: ReqKind::Image { idx: k as u32, max_w, attr_w: r.w, attr_h: r.h },
+                width,
+                cfg: cfg.clone(),
+            });
+        }
+        t.pending = n;
+    }
+
+    /// Dipanggil saat tab yang tampil berganti. `recent` berisi id tab, yang terbaru dilihat di depan.
+    fn tab_shown(&mut self, recent: &mut Vec<u64>) {
+        let id = self.tabs[self.cur].id;
+        recent.retain(|&x| x != id && self.tabs.iter().any(|t| t.id == x));
+        recent.insert(0, id);
+        if self.tabs[self.cur].page.as_ref().is_some_and(|p| p.released) {
+            if let Some(p) = self.tabs[self.cur].page.as_mut() {
+                p.released = false;
+            }
+            self.request_images(self.cur);
+        }
+        let mut total: usize = self.tabs.iter().filter_map(|t| t.page.as_ref()).map(|p| p.img_bytes).sum();
+        for &old in recent.iter().skip(1).rev() {
+            if total <= IMG_ALL_TABS {
+                break;
+            }
+            let Some(t) = self.tabs.iter_mut().find(|t| t.id == old) else { continue };
+            let Some(p) = t.page.as_mut().filter(|p| p.img_bytes > 0) else { continue };
+            total -= p.img_bytes;
+            p.img_bytes = 0;
+            p.released = true;
+            for slot in &mut p.imgs {
+                slot.data = None;
+            }
+            // Unduhan gambar yang masih antre untuk tab itu tidak perlu lagi.
+            self.net.cancel_tab(t.id);
+            t.pending = 0;
+        }
+    }
+
     fn close_tab(&mut self, i: usize) {
         if self.tabs.len() == 1 {
             self.quit = true;
@@ -321,6 +383,7 @@ impl App {
     }
 
     fn navigate_ex(&mut self, target: &str, post: Option<(Vec<u8>, String)>, push: bool, render: bool, direct: bool) {
+        cache::bypass(false);
         self.popup = None;
         self.menu = None;
         self.notice = None;
@@ -550,6 +613,7 @@ impl App {
             scroll,
             focus: None,
             img_bytes: 0,
+            released: false,
             info,
             find_hit: None,
             js: None,
@@ -563,26 +627,7 @@ impl App {
             t.page.as_mut().unwrap().js = js::spawn(boot, ctx);
         }
         config::add_history(url.as_str(), &title);
-        // Minta gambar.
-        let page = t.page.as_ref().unwrap();
-        let mut n = 0;
-        for (i, (slot, r)) in page.imgs.iter().zip(&page.doc.images).enumerate() {
-            if !slot.info.show {
-                continue;
-            }
-            n += 1;
-            self.net.submit(Req {
-                tab: tid,
-                gen,
-                cur_gen: gen_arc.clone(),
-                url: r.url.clone(),
-                kind: ReqKind::Image { idx: i as u32, max_w, attr_w: r.w, attr_h: r.h },
-                width,
-                cfg: cfg.clone(),
-            });
-        }
-        let t = &mut self.tabs[self.cur];
-        t.pending = n;
+        self.request_images(self.cur);
         if self.tabs[self.cur].id == tid {
             self.sync_addr();
         }
@@ -978,6 +1023,8 @@ impl App {
         let sc = t.page.as_ref().map(|p| p.scroll).unwrap_or(0);
         t.restore_scroll = Some(sc);
         self.navigate(&u, post, false, render);
+        // Segarkan: ambil ulang CSS dan gambar, jangan dari cache.
+        cache::bypass(true);
         self.tab().restore_scroll = Some(sc);
     }
 
@@ -2014,7 +2061,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Posisi gulir yang terakhir tampil: (kotak isi, scroll).
     let mut shown: Option<([i32; 4], i32)> = None;
 
+    let mut recent: Vec<u64> = Vec::new();
+
     while !app.quit {
+        if recent.first() != Some(&app.tabs[app.cur].id) {
+            app.tab_shown(&mut recent);
+        }
         while let Ok(r) = app.rx.try_recv() {
             app.on_resp(r);
             dirty = true;
