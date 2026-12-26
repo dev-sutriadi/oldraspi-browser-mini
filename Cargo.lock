@@ -604,18 +604,12 @@ dependencies = [
 
 [[package]]
 name = "rbrowse"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
- "ab_glyph",
  "cc",
- "gif",
- "html5ever",
- "image-webp",
- "jpeg-decoder",
- "markup5ever_rcdom",
- "png",
  "ring",
  "rustls",
+ "ruztpi-html",
  "ureq",
  "url",
  "webpki-roots",
@@ -691,6 +685,20 @@ dependencies = [
  "ring",
  "rustls-pki-types",
  "untrusted",
+]
+
+[[package]]
+name = "ruztpi-html"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "gif",
+ "html5ever",
+ "image-webp",
+ "jpeg-decoder",
+ "markup5ever_rcdom",
+ "png",
+ "url",
 ]
 
 [[package]]

@@ -16,7 +16,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y gcc-arm-linux-gnueabihf qemu-user
       - run: rustup target add arm-unknown-linux-musleabihf
       - name: Uji unit browser
-        run: cargo test --locked
+        run: cargo test --workspace --locked
       - name: Uji Worker (anti-SSRF)
         run: cd worker && node --test test/*.test.mjs
       - name: Build ARMv6 (Pi 1)
