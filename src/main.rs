@@ -2011,6 +2011,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cursor_now = cur_arrow;
     let mut last_layout = Instant::now();
     let mut dirty = true;
+    // Posisi gulir yang terakhir tampil: (kotak isi, scroll).
+    let mut shown: Option<([i32; 4], i32)> = None;
 
     while !app.quit {
         while let Ok(r) = app.rx.try_recv() {
@@ -2041,6 +2043,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dirty = true;
             match ev {
                 Event::Expose(e) if e.count == 0 => pres.invalidate(),
+                // Bagian jendela yang tertutup tidak bisa digeser server X: kirim ulang semuanya.
+                Event::GraphicsExposure(_) => pres.invalidate(),
+                Event::NoExposure(_) => dirty = was,
                 Event::ConfigureNotify(c) => {
                     if (c.width as i32, c.height as i32) != (app.w, app.h) {
                         app.w = c.width as i32;
@@ -2568,6 +2573,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let t0 = Instant::now();
             app.draw(&mut fb, &mut fonts);
+            let now = app.tabs[app.cur].page.as_ref().map(|p| ([app.content_x(), app.content_top(), app.page_w(), app.content_h()], p.scroll));
+            if let (Some((r0, s0)), Some((r, s))) = (shown, now) {
+                if r0 == r && s0 != s {
+                    pres.scroll(&conn, win, gc, r[0], r[1], r[2], r[3], s - s0)?;
+                }
+            }
+            shown = now;
             pres.present(&conn, win, gc, &fb)?;
             if std::env::var_os("RBROWSE_TIMING").is_some() {
                 eprintln!("bingkai: {:?}", t0.elapsed());

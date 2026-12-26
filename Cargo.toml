@@ -21,6 +21,9 @@ x11rb = { version = "0.13", default-features = false }
 [build-dependencies]
 cc = "1"
 
+[profile.release.package.ruztpi-html]
+opt-level = 3
+
 [profile.release]
 opt-level = "s"
 lto = true
