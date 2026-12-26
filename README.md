@@ -24,7 +24,12 @@ Fitur:
 - Margin, padding, `max-width` (termasuk memusatkan dengan `margin: auto`), dan baris flex sederhana
   (`gap`, `flex`, `flex-wrap`, `justify-content`); baris yang tidak muat disusun ke bawah
 - Gambar JPEG (didekode langsung pada skala kecil), PNG, GIF (bingkai pertama), WebP; diperkecil ke lebar layar,
-  disimpan RGB565; perbaikan gambar *lazy-load* (`data-src`, `srcset`); batas 14 MB gambar per tab
+  disimpan RGB565; perbaikan gambar *lazy-load* (`data-src`, `srcset`); batas 14 MB gambar per tab; bila semua tab lewat 24 MB, gambar tab yang paling lama
+  tidak dilihat dilepas dan dimuat lagi saat tab itu dibuka
+- Cache CSS dan gambar di `~/.cache/rbrowse` (paling banyak 32 MB). Hanya jawaban dengan `Cache-Control:
+  max-age` dan tanpa kue yang disimpan; F5 mengambil ulang, **Bersihkan riwayat** ikut menghapusnya, dan bisa
+  dimatikan di Pengaturan
+- Gulir menggeser gambar yang sudah tampil, sehingga hanya bagian baru yang dikirim ke server X
 - Formulir: teks, sandi, area teks, kotak centang, radio, pilihan (`<select>` dengan daftar gulir), tombol;
   kirim GET dan POST
 - Tab, bilah alamat (alamat atau kata kunci pencarian), mundur/maju dengan posisi gulir, muat ulang/hentikan,

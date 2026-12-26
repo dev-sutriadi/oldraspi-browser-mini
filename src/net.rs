@@ -1,6 +1,7 @@
 //! Jaringan: ambil halaman langsung (rustls) atau lewat proxy Cloudflare Worker, kue (cookie), unduhan,
 //! dan dekode gambar. Semua berjalan di utas pekerja agar antarmuka tidak macet.
 
+use crate::cache;
 use crate::cert;
 use crate::config::Config;
 use crate::dom::{self, BuildOpts, Doc};
@@ -246,6 +247,35 @@ struct Fetched {
     disposition: String,
     body: ureq::Body,
     via: Via,
+    /// Detik boleh disimpan di cache disk; None = jangan.
+    keep: Option<u64>,
+}
+
+/// CSS dan gambar lewat cache disk. Mengembalikan (tipe isi, isi).
+fn fetch_sub(req: &Req, url: &Url, image: bool, force_direct: bool, limit: u64) -> Result<(String, Vec<u8>), String> {
+    // Jawaban untuk pengguna yang membawa kue bisa bersifat pribadi: jangan dibaca dari atau ditulis ke disk.
+    let use_cache = req.cfg.cache && cookie_header(url).is_none();
+    let proxy = if force_direct { None } else { req.cfg.proxy_base() };
+    let key = match proxy {
+        // Gambar dari proxy sudah diperkecil menurut lebar.
+        Some(p) => format!("{p} {} {url}", if image { req.width } else { 0 }),
+        None => url.to_string(),
+    };
+    if use_cache {
+        if let Some(hit) = cache::get(&key) {
+            return Ok(hit);
+        }
+    }
+    let f = fetch(req, url, None, image, false, force_direct)?;
+    if !(200..300).contains(&f.status) {
+        return Err(format!("HTTP {}", f.status));
+    }
+    let mut body = f.body;
+    let v = body.with_config().limit(limit).read_to_vec().map_err(|e| e.to_string())?;
+    if let Some(secs) = f.keep.filter(|_| use_cache) {
+        cache::put(&key, &f.ctype, &v, secs);
+    }
+    Ok((f.ctype, v))
 }
 
 fn enc(s: &str) -> String {
@@ -304,7 +334,8 @@ fn fetch(req: &Req, url: &Url, post: Option<&(Vec<u8>, String)>, image: bool, re
         let ctype = get("content-type");
         let disposition = get("content-disposition");
         let via = if render { Via::ProxyRender } else { Via::Proxy };
-        return Ok(Fetched { url: final_url, status, ctype, disposition, body: res.into_body(), via });
+        let keep = if h.contains_key("x-set-cookie") { None } else { cache::lifetime(&get("cache-control")) };
+        return Ok(Fetched { url: final_url, status, ctype, disposition, body: res.into_body(), via, keep });
     }
 
     let mut cur = url.clone();
@@ -346,7 +377,9 @@ fn fetch(req: &Req, url: &Url, post: Option<&(Vec<u8>, String)>, image: bool, re
         let _ = res.get_uri();
         let get = |k: &str| res.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         let (ctype, disposition) = (get("content-type"), get("content-disposition"));
-        return Ok(Fetched { url: cur, status: st, ctype, disposition, body: res.into_body(), via: Via::Direct });
+        // Pengalihan tidak diikutkan: isinya milik alamat lain.
+        let keep = if res.headers().contains_key("set-cookie") || cur != *url { None } else { cache::lifetime(&get("cache-control")) };
+        return Ok(Fetched { url: cur, status: st, ctype, disposition, body: res.into_body(), via: Via::Direct, keep });
     }
     Err("Terlalu banyak pengalihan (redirect)".into())
 }
@@ -623,13 +656,8 @@ fn load_page(req: &Req, post: Option<&(Vec<u8>, String)>, render: bool, force_di
     let run_js = is_html && !render && req.cfg.js_on(&final_url);
     let mut css = HashMap::new();
     let doc = dom::build(&html, &final_url, &opts, |u| {
-        let r = fetch(req, u, None, false, false, force_direct).ok()?;
-        if !(200..300).contains(&r.status) {
-            return None;
-        }
-        let mut b = r.body;
-        let v = b.with_config().limit(600_000).read_to_vec().ok()?;
-        let text = decode_text(&v, &r.ctype);
+        let (ctype, v) = fetch_sub(req, u, false, force_direct, 600_000).ok()?;
+        let text = decode_text(&v, &ctype);
         if run_js {
             css.insert(u.clone(), text.clone());
         }
@@ -736,12 +764,7 @@ fn load_image(req: &Req, max_w: u32, aw: Option<u32>, ah: Option<u32>) -> Result
     } else if req.url.scheme() == "data" {
         image::data_url(req.url.as_str())?
     } else {
-        let f = fetch(req, &req.url, None, true, false, false)?;
-        if !(200..300).contains(&f.status) {
-            return Err(format!("HTTP {}", f.status));
-        }
-        let mut body = f.body;
-        body.with_config().limit(IMG_LIMIT).read_to_vec().map_err(|e| e.to_string())?
+        fetch_sub(req, &req.url, true, false, IMG_LIMIT)?.1
     };
     decode_image(&bytes, max_w, aw, ah)
 }

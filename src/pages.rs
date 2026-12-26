@@ -122,7 +122,8 @@ fn settings(cfg: &Config, msg: Option<&str>) -> String {
 <p class=kecil>Untuk menu, tab, formulir, dan isi yang diambil belakangan. Tanpa animasi, canvas, video, iklan, dan pelacak. Situs aplikasi besar tetap tidak jalan.</p>
 <h3>Tampilan</h3>
 <p><input type=checkbox name=images value=1{}> Muat gambar &nbsp; maksimal <input name=max_images size=4 value=\"{}\"> gambar per halaman</p>
-<p><input type=checkbox name=css value=1{}> Pakai CSS situs (warna, sembunyikan menu tersembunyi)</p>
+<p><input type=checkbox name=css value=1{}> Pakai CSS situs (warna, tata letak, sembunyikan menu tersembunyi)</p>
+<p><input type=checkbox name=cache value=1{}> Simpan CSS dan gambar di disk (paling banyak 32 MB, di ~/.cache/rbrowse)</p>
 <p>Ukuran huruf dasar <input name=font_size size=4 value=\"{}\"> px</p>
 <h3>Lainnya</h3>
 <p>Beranda<br><input name=home size=48 value=\"{}\"></p>
@@ -138,6 +139,7 @@ fn settings(cfg: &Config, msg: Option<&str>) -> String {
         ck(cfg.images),
         cfg.max_images,
         ck(cfg.css),
+        ck(cfg.cache),
         cfg.font_size,
         e(&cfg.home),
         e(&cfg.search),
@@ -163,6 +165,7 @@ pub fn apply_settings(cfg: &Config, body: &[u8]) -> Config {
     c.js = false;
     c.images = false;
     c.css = false;
+    c.cache = false;
     for (k, v) in url::form_urlencoded::parse(body) {
         let v = v.trim().to_string();
         match &*k {
@@ -172,6 +175,7 @@ pub fn apply_settings(cfg: &Config, body: &[u8]) -> Config {
             "js" => c.js = true,
             "images" => c.images = true,
             "css" => c.css = true,
+            "cache" => c.cache = true,
             "max_images" => c.max_images = v.parse().unwrap_or(40).min(500),
             "font_size" => c.font_size = v.parse().unwrap_or(14).clamp(9, 32),
             "home" => c.home = if v.is_empty() { "about:start".into() } else { v },
@@ -212,6 +216,7 @@ fn bookmarks(query: &str) -> String {
 fn history(query: &str) -> String {
     if query == "bersihkan=1" {
         config::write_list("history", &[]);
+        crate::cache::clear();
     }
     let h = config::read_list("history");
     let mut s = String::from("<h1>Riwayat</h1><p><a href=\"about:history?bersihkan=1\">Bersihkan riwayat</a></p><ul>");

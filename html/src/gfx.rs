@@ -74,22 +74,33 @@ impl Fb {
         self.rect(x, y, 1, h, c);
         self.rect(x + w - 1, y, 1, h, c);
     }
-    #[inline]
-    pub fn blend(&mut self, x: i32, y: i32, a: u8, c: u32) {
-        if a == 0 || x < self.clip.0 || y < self.clip.1 || x >= self.clip.2 || y >= self.clip.3 {
+    /// Campurkan mask cakupan sebuah huruf (w x h) di (x, y). Pemotongan dihitung sekali per huruf.
+    pub fn glyph(&mut self, x: i32, y: i32, w: i32, h: i32, cov: &[u8], c: u32) {
+        let (x0, x1) = (x.max(self.clip.0), (x + w).min(self.clip.2));
+        let (y0, y1) = (y.max(self.clip.1), (y + h).min(self.clip.3));
+        if x0 >= x1 {
             return;
         }
-        let d = &mut self.px[(y * self.w + x) as usize];
-        if a == 255 {
-            *d = c;
-            return;
+        let (crb, cg) = (c & 0xff00ff, c & 0x00ff00);
+        let n = (x1 - x0) as usize;
+        for yy in y0..y1 {
+            let s = ((yy - y) * w + x0 - x) as usize;
+            let d = (yy * self.w + x0) as usize;
+            for (p, &a) in self.px[d..d + n].iter_mut().zip(&cov[s..s + n]) {
+                if a == 0 {
+                    continue;
+                }
+                if a == 255 {
+                    *p = c;
+                    continue;
+                }
+                // Merah dan biru dicampur sekaligus; pembagi 256 menggantikan 255.
+                let a = a as u32 + (a >> 7) as u32;
+                let rb = (crb * a + (*p & 0xff00ff) * (256 - a)) >> 8 & 0xff00ff;
+                let g = (cg * a + (*p & 0x00ff00) * (256 - a)) >> 8 & 0x00ff00;
+                *p = rb | g;
+            }
         }
-        let a = a as u32;
-        let mix = |s: u32, t: u32| (s * a + t * (255 - a)) / 255;
-        let r = mix(c >> 16 & 255, *d >> 16 & 255);
-        let g = mix(c >> 8 & 255, *d >> 8 & 255);
-        let b = mix(c & 255, *d & 255);
-        *d = r << 16 | g << 8 | b;
     }
     /// Salin gambar ke (x, y), diskalakan ke dw x dh (tetangga terdekat) bila ukurannya berbeda.
     pub fn blit(&mut self, img: &Image, x: i32, y: i32, dw: i32, dh: i32) {
@@ -98,13 +109,25 @@ impl Fb {
         }
         let (x0, x1) = (x.max(self.clip.0), (x + dw).min(self.clip.2));
         let (y0, y1) = (y.max(self.clip.1), (y + dh).min(self.clip.3));
+        if x0 >= x1 {
+            return;
+        }
+        // Tanpa penskalaan tidak perlu tabel; selain itu pembagian dilakukan sekali per kolom.
+        let same = dw == img.w as i32;
+        let cols: Vec<u32> = if same { Vec::new() } else { (x0..x1).map(|xx| ((xx - x) as u64 * img.w as u64 / dw as u64) as u32).collect() };
         for yy in y0..y1 {
             let sy = ((yy - y) as u64 * img.h as u64 / dh as u64) as usize;
             let srow = &img.px[sy * img.w as usize..(sy + 1) * img.w as usize];
             let drow = (yy * self.w) as usize;
-            for xx in x0..x1 {
-                let sx = ((xx - x) as u64 * img.w as u64 / dw as u64) as usize;
-                self.px[drow + xx as usize] = from565(srow[sx]);
+            let dst = &mut self.px[drow + x0 as usize..drow + x1 as usize];
+            if same {
+                for (d, &p) in dst.iter_mut().zip(&srow[(x0 - x) as usize..]) {
+                    *d = from565(p);
+                }
+            } else {
+                for (d, &sx) in dst.iter_mut().zip(&cols) {
+                    *d = from565(srow[sx as usize]);
+                }
             }
         }
     }

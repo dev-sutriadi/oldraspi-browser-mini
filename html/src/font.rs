@@ -165,11 +165,7 @@ impl Fonts {
             }
             let gx = x + pen + g.x;
             let gy = base + g.y;
-            for row in 0..g.h as i32 {
-                for col in 0..g.w as i32 {
-                    fb.blend(gx + col, gy + row, g.cov[(row * g.w as i32 + col) as usize], color);
-                }
-            }
+            fb.glyph(gx, gy, g.w as i32, g.h as i32, &g.cov, color);
             pen += g.adv;
         }
         pen
