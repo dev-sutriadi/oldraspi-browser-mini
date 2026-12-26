@@ -57,6 +57,8 @@ struct HistEntry {
 struct ImgSlot {
     info: ImgInfo,
     data: Option<Image>,
+    /// Boleh diunduh. Salah hanya pada mode "muat bila diminta".
+    wanted: bool,
 }
 
 struct Page {
@@ -283,6 +285,48 @@ impl App {
         }
     }
 
+    /// Muat gambar yang ditunda: satu (`only`) atau semua di tab aktif.
+    fn load_images(&mut self, only: Option<u32>) {
+        let width = self.page_w();
+        let max_w = (width - 24).max(32) as u32;
+        let cfg = self.cfg.clone();
+        let t = &mut self.tabs[self.cur];
+        let Some(page) = t.page.as_mut() else { return };
+        for (k, (slot, r)) in page.imgs.iter_mut().zip(&page.doc.images).enumerate() {
+            // Yang sudah diminta sedang diunduh atau sudah tampil.
+            if !slot.info.show || slot.wanted || only.is_some_and(|o| o != k as u32) {
+                continue;
+            }
+            slot.wanted = true;
+            t.pending += 1;
+            self.net.submit(Req {
+                tab: t.id,
+                gen: t.gen.load(Ordering::Relaxed),
+                cur_gen: t.gen.clone(),
+                url: r.url.clone(),
+                kind: ReqKind::Image { idx: k as u32, max_w, attr_w: r.w, attr_h: r.h },
+                width,
+                cfg: cfg.clone(),
+            });
+        }
+    }
+
+    fn toggle_lazy_images(&mut self) {
+        let mut c = (*self.cfg).clone();
+        c.lazy_images = !c.lazy_images;
+        let on = c.lazy_images;
+        if let Err(e) = c.save() {
+            self.notice = Some(format!("Gagal menyimpan pengaturan: {e}"));
+            return;
+        }
+        self.cfg = Arc::new(c);
+        if on {
+            self.notice = Some("Gambar halaman berikutnya dimuat hanya bila diminta (klik kanan).".into());
+        } else {
+            self.load_images(None);
+        }
+    }
+
     /// Minta gambar yang belum ada di memori untuk tab ke-i.
     fn request_images(&mut self, i: usize) {
         let width = self.page_w();
@@ -293,7 +337,7 @@ impl App {
         let gen = t.gen.load(Ordering::Relaxed);
         let mut n = 0;
         for (k, (slot, r)) in page.imgs.iter().zip(&page.doc.images).enumerate() {
-            if !slot.info.show || slot.data.is_some() {
+            if !slot.info.show || !slot.wanted || slot.data.is_some() {
                 continue;
             }
             n += 1;
@@ -555,9 +599,18 @@ impl App {
                     (Some(w), Some(h)) if w > 0 => Some(fit(w, h, max_w)),
                     _ => None,
                 };
-                ImgSlot { info: ImgInfo { size, show }, data: None }
+                // Gambar data: dan berkas lokal tidak memakai jaringan; halaman yang isinya gambar itu sendiri
+                // memang sengaja dibuka.
+                let wanted = !cfg.lazy_images || matches!(r.url.scheme(), "data" | "file") || r.url == url;
+                ImgSlot { info: ImgInfo { size, show }, data: None, wanted }
             })
             .collect();
+        // Kotak gambar yang belum dimuat diberi tulisan supaya cukup besar untuk diklik kanan.
+        for (slot, r) in imgs.iter().zip(&mut doc.images) {
+            if !slot.wanted && r.alt.trim().is_empty() {
+                r.alt = "gambar".into();
+            }
+        }
         let mut info = None;
         if doc.js_needed && boot.is_none() {
             info = Some(match (cfg.proxy_base().is_some(), via) {
@@ -895,8 +948,9 @@ impl App {
         doc.images = images;
         for (i, r) in doc.images.iter().enumerate().skip(known) {
             let show = cfg.images && i < cfg.max_images as usize;
-            p.imgs.push(ImgSlot { info: ImgInfo { size: r.w.zip(r.h).map(|(w, h)| fit(w, h, max_w)), show }, data: None });
-            if show {
+            let wanted = !cfg.lazy_images || matches!(r.url.scheme(), "data" | "file");
+            p.imgs.push(ImgSlot { info: ImgInfo { size: r.w.zip(r.h).map(|(w, h)| fit(w, h, max_w)), show }, data: None, wanted });
+            if show && wanted {
                 t.pending += 1;
                 self.net.submit(Req {
                     tab: t.id,
@@ -1551,7 +1605,9 @@ impl App {
                 if run {
                     s += "Menjalankan JavaScript… · ";
                 }
-                s + &format!("Selesai · {} tautan, {} gambar", p.lay.links.iter().filter(|l| !l.is_empty()).count(), p.imgs.iter().filter(|i| i.data.is_some()).count())
+                let waiting = p.imgs.iter().filter(|i| i.info.show && !i.wanted).count();
+                let hint = if waiting > 0 { format!(" · {waiting} belum dimuat (klik kanan)") } else { String::new() };
+                s + &format!("Selesai · {} tautan, {} gambar", p.lay.links.iter().filter(|l| !l.is_empty()).count(), p.imgs.iter().filter(|i| i.data.is_some()).count()) + &hint
             }
         } else {
             String::new()
@@ -1630,6 +1686,8 @@ impl App {
                 Entry::new("Perkecil", "Ctrl+-", Cmd::ZoomOut),
                 Entry::new("Ukuran normal", "Ctrl+0", Cmd::ZoomReset),
                 Entry::sep(),
+                Entry::new(if self.cfg.lazy_images { "Muat gambar langsung" } else { "Muat gambar bila diminta" }, "", Cmd::ToggleLazyImages),
+                Entry::sep(),
                 Entry::new("Panel Favorit", "Ctrl+I", Cmd::FavPanel),
                 Entry::new("Panel Riwayat", "Ctrl+H", Cmd::HistPanel),
             ],
@@ -1667,13 +1725,13 @@ impl App {
     }
 
     /// Indeks gambar di bawah penunjuk.
-    fn image_at(&self, x: i32, y: i32) -> Option<Url> {
+    fn image_at(&self, x: i32, y: i32) -> Option<(u32, Url)> {
         let top = self.content_top();
         let p = self.tabs[self.cur].page.as_ref()?;
         let (x, py) = (x - self.content_x(), y - top + p.scroll);
         p.lay.items.iter().rev().find_map(|it| match it {
             Item::Img { x: ix, y: iy, w, h, img, .. } if x >= *ix && x < ix + w && py >= *iy && py < iy + h => {
-                p.doc.images.get(*img as usize).map(|r| r.url.clone())
+                p.doc.images.get(*img as usize).map(|r| (*img, r.url.clone()))
             }
             _ => None,
         })
@@ -1691,7 +1749,17 @@ impl App {
             v.push(Entry::new("Simpan tautan", "", Cmd::Save(u.clone())).enabled(u.starts_with("http")));
             v.push(Entry::sep());
         }
-        if let Some(u) = img {
+        let waiting = |k: Option<u32>| {
+            t.page.as_ref().is_some_and(|p| p.imgs.iter().enumerate().any(|(i, s)| s.info.show && !s.wanted && k.is_none_or(|k| k == i as u32)))
+        };
+        if let Some((k, _)) = img.as_ref().filter(|(k, _)| waiting(Some(*k))) {
+            v.push(Entry::new("Muat gambar ini", "", Cmd::LoadImage(Some(*k))));
+        }
+        if waiting(None) {
+            v.push(Entry::new("Muat semua gambar", "", Cmd::LoadImage(None)));
+            v.push(Entry::sep());
+        }
+        if let Some((_, u)) = img {
             let remote = matches!(u.scheme(), "http" | "https");
             let u = u.to_string();
             v.push(Entry::new("Lihat di Picture Viewer", "", Cmd::ViewImage(u.clone())).enabled(remote || u.starts_with("file:")));
@@ -1815,6 +1883,8 @@ impl App {
             Cmd::Copy(u) => self.clip_req = Some(ClipReq::Copy(u)),
             Cmd::Save(u) => self.save(&u, false),
             Cmd::ViewImage(u) => self.save(&u, true),
+            Cmd::LoadImage(k) => self.load_images(k),
+            Cmd::ToggleLazyImages => self.toggle_lazy_images(),
         }
     }
 

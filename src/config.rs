@@ -17,6 +17,8 @@ pub struct Config {
     pub css: bool,
     /// Simpan CSS dan gambar di disk.
     pub cache: bool,
+    /// Jangan unduh gambar sampai diminta (klik kanan).
+    pub lazy_images: bool,
     pub max_images: u32,
     pub font_size: u16,
     pub home: String,
@@ -37,6 +39,7 @@ impl Default for Config {
             images: true,
             css: true,
             cache: true,
+            lazy_images: false,
             max_images: 40,
             font_size: 14,
             home: "about:start".into(),
@@ -73,6 +76,7 @@ impl Config {
                 "images" => c.images = yes(&v),
                 "css" => c.css = yes(&v),
                 "cache" => c.cache = yes(&v),
+                "lazy_images" => c.lazy_images = yes(&v),
                 "max_images" => c.max_images = v.parse().unwrap_or(40).min(500),
                 "font_size" => c.font_size = v.parse().unwrap_or(14).clamp(9, 32),
                 "home" if !v.is_empty() => c.home = v,
@@ -89,8 +93,8 @@ impl Config {
         std::fs::create_dir_all(&d)?;
         let b = |v: bool| if v { "1" } else { "0" };
         let s = format!(
-            "# Pengaturan rbrowse. proxy kosong = mode langsung (tanpa server).\nproxy={}\nkey={}\nrender={}\njs={}\nimages={}\ncss={}\ncache={}\nmax_images={}\nfont_size={}\nhome={}\nsearch={}\nuser_agent={}\n",
-            self.proxy, self.key, b(self.render), b(self.js), b(self.images), b(self.css), b(self.cache), self.max_images, self.font_size, self.home, self.search, self.user_agent
+            "# Pengaturan rbrowse. proxy kosong = mode langsung (tanpa server).\nproxy={}\nkey={}\nrender={}\njs={}\nimages={}\ncss={}\ncache={}\nlazy_images={}\nmax_images={}\nfont_size={}\nhome={}\nsearch={}\nuser_agent={}\n",
+            self.proxy, self.key, b(self.render), b(self.js), b(self.images), b(self.css), b(self.cache), b(self.lazy_images), self.max_images, self.font_size, self.home, self.search, self.user_agent
         );
         let p = d.join("config");
         let tmp = d.join("config.tmp");
