@@ -20,7 +20,9 @@ Fitur:
   `background`, `font-*`, `text-align`, `text-decoration`, `white-space`, `list-style`, dan teknik "sembunyi"
   (`clip`, `opacity:0`, `left:-9999px`) sehingga menu tersembunyi dan teks pembaca layar tidak ikut tampil
 - Tata letak blok/baris, daftar bertingkat, tabel berkolom (tabel sempit/terlalu banyak kolom disusun ke bawah),
-  `<pre>`, kutipan, garis, `<details>` tertutup; float/flex/grid disusun berurutan ke bawah (gaya mode pembaca)
+  `<pre>`, kutipan, garis, `<details>` tertutup; float dan grid disusun berurutan ke bawah (gaya mode pembaca)
+- Margin, padding, `max-width` (termasuk memusatkan dengan `margin: auto`), dan baris flex sederhana
+  (`gap`, `flex`, `flex-wrap`, `justify-content`); baris yang tidak muat disusun ke bawah
 - Gambar JPEG (didekode langsung pada skala kecil), PNG, GIF (bingkai pertama), WebP; diperkecil ke lebar layar,
   disimpan RGB565; perbaikan gambar *lazy-load* (`data-src`, `srcset`); batas 14 MB gambar per tab
 - Formulir: teks, sandi, area teks, kotak centang, radio, pilihan (`<select>` dengan daftar gulir), tombol;
@@ -227,8 +229,10 @@ Fungsinya menampilkan HTML dengan gaya yang tertanam di dalamnya (`<style>` dan 
 ## Keterbatasan
 
 - JavaScript hanya untuk hal dasar (lihat di atas); situs aplikasi butuh mode render lewat Worker
-- Tanpa float, flex, grid, posisi absolut, lebar/tinggi CSS, margin/padding CSS (memakai jarak bawaan),
-  font web, SVG, AVIF, video/audio (tampil sebagai tautan), animasi GIF (bingkai pertama saja)
+- Tanpa float, grid, posisi absolut, tinggi CSS, garis tepi (border) CSS, font web, SVG, AVIF,
+  video/audio (tampil sebagai tautan), animasi GIF (bingkai pertama saja)
+- Flex hanya untuk baris: tanpa `order`, `align-items`, dan arah terbalik; `width` hanya berlaku untuk
+  butir flex dan blok yang dipusatkan; margin dan padding kiri-kanan dibatasi seperenam lebar
 - Satu keluarga font (DejaVu Sans/Mono); karakter yang tidak ada (mis. CJK, emoji) tampil sebagai kotak
 - Belum ada metode input (XIM/IBus) dan kunci mati (dead keys); pilih/salin teks halaman belum ada
   (alamat bisa disalin dengan Ctrl+C di bilah alamat)

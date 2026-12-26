@@ -1,6 +1,6 @@
 [package]
 name = "ruztpi-html"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Mesin HTML ringan Ruztpi: parser, CSS dasar, tata letak, dan gambar CPU. Tanpa jaringan, X11, dan JavaScript"
 license = "MIT"

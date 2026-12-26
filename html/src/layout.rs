@@ -1,8 +1,8 @@
 //! Tata letak sederhana: aliran blok dan baris, daftar, tabel kolom, gambar, dan kontrol formulir.
 //! Tanpa float/flex/grid: elemen seperti itu disusun berurutan ke bawah (gaya mode pembaca).
 
-use crate::css::{Align, Display, Ws};
-use crate::dom::{Control, CtrlKind, Doc, Kind, NONE, Style};
+use crate::css::{Align, Display, Ws, Dim, Justify, Len};
+use crate::dom::{Control, CtrlKind, Doc, Kind, NONE, Style, BoxStyle};
 use crate::font::{Face, Fonts};
 use std::collections::HashMap;
 
@@ -80,10 +80,24 @@ struct L<'a> {
     lwidth: i32,
     align: Align,
     space: bool,
+    /// Jarak horizontal elemen inline yang belum dipakai.
+    lead: i32,
+    /// Node berikutnya adalah butir flex: disusun sebagai blok.
+    item: bool,
+    /// Kotak latar blok yang terakhir selesai (untuk meregangkan butir flex).
+    last_bg: Option<usize>,
     link: u32,
     marker: Option<(String, Style)>,
     zoom: f32,
     reader: bool,
+}
+
+/// Kotak horizontal blok: geser dari tepi kiri wadah, lebar kotak, dan padding.
+struct HBox {
+    x: i32,
+    w: i32,
+    pl: i32,
+    pr: i32,
 }
 
 /// Latar dan lebar kolom teks mode baca.
@@ -107,6 +121,9 @@ pub fn layout(doc: &Doc, ctrls: &[Control], imgs: &[ImgInfo], f: &mut Fonts, wid
         lwidth: width - 2 * pad,
         align: Align::Left,
         space: false,
+        lead: 0,
+        item: false,
+        last_bg: None,
         link: NONE,
         marker: None,
         zoom,
@@ -142,7 +159,7 @@ pub fn layout(doc: &Doc, ctrls: &[Control], imgs: &[ImgInfo], f: &mut Fonts, wid
             b = p;
         }
         let root = doc.body;
-        l.block_children(root, pad, width - 2 * pad);
+        l.body(root, pad);
     }
     l.flush(false);
     l.out.height = l.y + pad + l.margin.min(16);
@@ -170,6 +187,222 @@ impl<'a> L<'a> {
         let face = Face::pick(s.bold, s.italic, s.mono);
         let (a, d, lh) = self.f.metrics(size, face);
         (a, d, lh, size, face)
+    }
+
+    fn body(&mut self, n: u32, pad: i32) {
+        let s = self.st(n);
+        let width = self.lwidth + 2 * pad;
+        let h = self.hbox(s, width, [pad, pad], [0, 0], false);
+        let bx = s.bx.as_deref();
+        let top = bx.and_then(|b| b.margin[0]).map_or(pad, |d| self.vlen(d, s));
+        let pt = bx.and_then(|b| b.padding[0]).map_or(0, |d| self.vlen(d, s));
+        self.y = top + pt;
+        self.lx = h.x + h.pl;
+        self.lwidth = h.w - h.pl - h.pr;
+        self.align = s.align;
+        match bx.filter(|b| b.flex) {
+            Some(b) if !b.column && self.flex_row(n, b, s) => {}
+            _ => self.block_children(n, self.lx, self.lwidth),
+        }
+    }
+
+    /// Panjang CSS dalam piksel; persen terhadap `base`. Auto = None.
+    fn len(&self, d: Dim, s: &Style, base: i32) -> Option<i32> {
+        let px = match d {
+            Dim::Auto => return None,
+            Dim::Len(Len::Px(p)) => p * self.zoom,
+            Dim::Len(Len::Em(e)) => e * s.size * self.zoom,
+            Dim::Len(Len::Rem(r)) => r * 16.0 * self.zoom,
+            Dim::Pct(p) => p * base as f32 / 100.0,
+        };
+        Some(px.clamp(0.0, 4000.0) as i32)
+    }
+
+    fn vlen(&self, d: Dim, s: &Style) -> i32 {
+        match d {
+            Dim::Pct(_) => 0,
+            _ => self.len(d, s, 0).unwrap_or(0).min(48),
+        }
+    }
+
+    /// Kotak horizontal sebuah blok di dalam lebar `avail` (x relatif terhadap self.lx - self.lx = 0 untuk body).
+    /// Margin dan padding dibatasi seperenam lebar supaya gaya desktop tidak meremas layar kecil.
+    fn hbox(&self, s: &Style, avail: i32, dm: [i32; 2], dp: [i32; 2], item: bool) -> HBox {
+        let bx = if self.reader { None } else { s.bx.as_deref() };
+        let cap = (avail / 6).max(0);
+        let side = |v: Option<Dim>, def: i32| v.map_or(def, |d| self.len(d, s, avail).unwrap_or(0)).min(cap);
+        let m = |i: usize| bx.and_then(|b| b.margin[i]);
+        let p = |i: usize| bx.and_then(|b| b.padding[i]);
+        let (ml, mr) = (side(m(3), dm[0]), side(m(1), dm[1]));
+        let (mut pl, mut pr) = (side(p(3), dp[0]), side(p(1), dp[1]));
+        let room = (avail - ml - mr).max(20);
+        let mut w = room;
+        let (al, ar) = (!item && m(3) == Some(Dim::Auto), !item && m(1) == Some(Dim::Auto));
+        if let Some(b) = bx {
+            if let Some(mw) = b.max_width.and_then(|d| self.len(d, s, avail)) {
+                w = w.min(mw.max(40));
+            }
+            // `width` hanya dipakai untuk memusatkan blok; tanpa float, lebar tetap lain malah merusak.
+            if al && ar {
+                if let Some(wd) = b.width.and_then(|d| self.len(d, s, avail)) {
+                    w = w.min(wd.max(40));
+                }
+            }
+        }
+        let off = match (al, ar) {
+            (true, true) => (room - w) / 2,
+            (true, false) => room - w,
+            _ => 0,
+        };
+        if w - pl - pr < 20 {
+            (pl, pr) = (0, 0);
+        }
+        HBox { x: ml + off, w, pl, pr }
+    }
+
+    /// Margin + padding kiri dan kanan tanpa persen (untuk elemen inline dan pengukuran).
+    fn sides(&self, s: &Style) -> (i32, i32) {
+        let Some(b) = s.bx.as_deref().filter(|_| !self.reader) else { return (0, 0) };
+        let one = |v: Option<Dim>| v.and_then(|d| self.len(d, s, 0)).unwrap_or(0).min(48);
+        (one(b.margin[3]) + one(b.padding[3]), one(b.margin[1]) + one(b.padding[1]))
+    }
+
+    /// Susun anak-anak wadah flex berjajar. False = tidak muat; susun sebagai blok biasa.
+    fn flex_row(&mut self, n: u32, b: &BoxStyle, s: &'a Style) -> bool {
+        struct It {
+            node: u32,
+            base: i32,
+            min: i32,
+            grow: f32,
+            auto_left: bool,
+        }
+        let doc = self.doc;
+        let w = self.lwidth;
+        let gap = b.col_gap.and_then(|d| self.len(d, s, w)).unwrap_or(0).min(w / 8);
+        let rgap = b.row_gap.map_or(0, |d| self.vlen(d, s));
+        let mut items = Vec::new();
+        for &c in &doc.nodes[n as usize].children {
+            let cs = self.st(c);
+            if cs.display == Display::None || matches!(&doc.nodes[c as usize].kind, Kind::Text(t) if t.trim().is_empty()) {
+                continue;
+            }
+            if items.len() >= 64 {
+                return false;
+            }
+            let (mn, pf) = self.measure(c, 0);
+            let cb = cs.bx.as_deref();
+            let min = mn.min(w);
+            let set = cb.and_then(|x| x.basis.filter(|d| *d != Dim::Auto).or(x.width)).and_then(|d| self.len(d, cs, w));
+            // Sedikit kelonggaran supaya pembulatan tidak membungkus teks yang seharusnya muat.
+            let base = set.unwrap_or(pf + 1).min(w);
+            items.push(It {
+                node: c,
+                base,
+                min,
+                grow: cb.map_or(0.0, |x| x.grow),
+                auto_left: cb.is_some_and(|x| x.margin[3] == Some(Dim::Auto)),
+            });
+        }
+        if items.is_empty() {
+            return true;
+        }
+        let mut lines: Vec<(usize, usize)> = Vec::new();
+        if b.wrap {
+            let (mut start, mut used) = (0, 0);
+            for (i, it) in items.iter().enumerate() {
+                let need = it.base.max(it.min);
+                if i > start && used + gap + need > w {
+                    lines.push((start, i));
+                    (start, used) = (i, 0);
+                }
+                used += need + if i > start { gap } else { 0 };
+            }
+            lines.push((start, items.len()));
+        } else {
+            if items.iter().map(|i| i.min).sum::<i32>() + gap * (items.len() as i32 - 1) > w {
+                return false;
+            }
+            lines.push((0, items.len()));
+        }
+        self.flush(false);
+        self.y += self.margin;
+        self.margin = 0;
+        let saved = (self.lx, self.lwidth, self.align);
+        for (li, &(a, z)) in lines.iter().enumerate() {
+            if li > 0 {
+                self.y += rgap;
+            }
+            let line = &items[a..z];
+            let gaps = gap * (line.len() as i32 - 1);
+            let mut ws: Vec<i32> = line.iter().map(|i| i.base).collect();
+            let grow: f32 = line.iter().map(|i| i.grow).sum();
+            let free = w - gaps - ws.iter().sum::<i32>();
+            if free > 0 && grow > 0.0 {
+                for (x, it) in ws.iter_mut().zip(line) {
+                    *x += (free as f32 * it.grow / grow.max(1.0)) as i32;
+                }
+            }
+            for (x, it) in ws.iter_mut().zip(line) {
+                *x = (*x).max(it.min).max(1);
+            }
+            let over = ws.iter().sum::<i32>() + gaps - w;
+            if over > 0 {
+                let room: i64 = ws.iter().zip(line).map(|(x, i)| (x - i.min).max(0) as i64).sum();
+                for (x, it) in ws.iter_mut().zip(line) {
+                    let r = (*x - it.min).max(0) as i64;
+                    *x -= (over as i64 * r / room.max(1)).min(r) as i32;
+                }
+            }
+            let free = (w - gaps - ws.iter().sum::<i32>()).max(0);
+            let autos = line.iter().filter(|i| i.auto_left).count() as i32;
+            let count = line.len() as i32;
+            let (mut x, between) = match b.justify {
+                _ if autos > 0 => (0, 0),
+                Justify::Start => (0, 0),
+                Justify::Center => (free / 2, 0),
+                Justify::End => (free, 0),
+                Justify::Between => (0, if count > 1 { free / (count - 1) } else { 0 }),
+                Justify::Around => (free / count / 2, free / count),
+            };
+            x += saved.0;
+            let y_line = self.y;
+            let mut y_end = y_line;
+            let mut bgs = Vec::new();
+            for (&iw, it) in ws.iter().zip(line) {
+                if it.auto_left {
+                    x += free / autos;
+                }
+                self.y = y_line;
+                self.margin = 0;
+                self.space = false;
+                self.lead = 0;
+                (self.lx, self.lwidth, self.align) = (x, iw.max(1), s.align);
+                self.last_bg = None;
+                self.item = true;
+                self.node(it.node, None);
+                self.item = false;
+                self.flush(false);
+                let mb = self.margin;
+                if self.st(it.node).bg.is_some() {
+                    if let Some(i) = self.last_bg {
+                        bgs.push((i, mb));
+                    }
+                }
+                y_end = y_end.max(self.y + mb);
+                x += iw + gap + between;
+            }
+            // Latar butir diregangkan setinggi baris, seperti bawaan flex.
+            for (i, mb) in bgs {
+                if let Some(Item::Rect { y, h, .. }) = self.out.items.get_mut(i) {
+                    *h = (y_end - mb - *y).max(*h);
+                }
+            }
+            self.y = y_end;
+            self.margin = 0;
+        }
+        (self.lx, self.lwidth, self.align) = saved;
+        self.space = false;
+        true
     }
 
     /// Tutup baris berjalan dan pindahkan hasilnya ke daftar item.
@@ -245,7 +478,7 @@ impl<'a> L<'a> {
                 FragKind::Text { text, size, face, color, deco } => {
                     if let Some(i) = last_text {
                         if let Some(Item::Text { x: px, w: pw, text: pt, size: ps, face: pf, color: pc, deco: pd, link: pl, base: pb, .. }) = self.out.items.get_mut(i) {
-                            if *ps == size && *pf == face && *pc == color && *pd == deco && *pl == fr.link && *pb == base && x >= *px + *pw {
+                            if *ps == size && *pf == face && *pc == color && *pd == deco && *pl == fr.link && *pb == base && x >= *px + *pw && x - (*px + *pw) <= (size as i32 * 2 / 3).max(3) {
                                 if x > *px + *pw {
                                     pt.push(' ');
                                 }
@@ -271,15 +504,17 @@ impl<'a> L<'a> {
         self.y += line_h;
         self.line_w = 0;
         self.space = false;
+        self.lead = 0;
     }
 
     fn push_frag(&mut self, mut fr: Frag, space_w: i32) {
         let sp = if self.space && !self.line.is_empty() { space_w } else { 0 };
-        if !self.line.is_empty() && self.line_w + sp + fr.w > self.lwidth {
+        if !self.line.is_empty() && self.line_w + sp + self.lead + fr.w > self.lwidth {
             self.flush(false);
             return self.push_frag(fr, 0);
         }
         let sp = if self.line.is_empty() { 0 } else { sp };
+        let sp = sp + std::mem::take(&mut self.lead).min((self.lwidth - self.line_w - sp - fr.w).max(0));
         fr.x = self.line_w + sp;
         self.line_w += sp + fr.w;
         self.line.push(fr);
@@ -388,13 +623,26 @@ impl<'a> L<'a> {
     }
 
     fn block_children(&mut self, n: u32, x0: i32, w: i32) {
+        self.block_children_gap(n, x0, w, 0);
+    }
+
+    fn block_children_gap(&mut self, n: u32, x0: i32, w: i32, gap: i32) {
         let saved = (self.lx, self.lwidth, self.align);
         self.lx = x0;
         self.lwidth = w.max(20);
         self.align = self.st(n).align;
         let kids = &self.doc.nodes[n as usize].children;
         let mut num = self.doc.attr(n, "start").and_then(|s| s.parse::<i32>().ok()).unwrap_or(1);
+        let mut last = None;
         for &c in kids {
+            // Jarak antar butir flex kolom, hanya di antara butir yang benar-benar tampil.
+            if gap > 0 {
+                let now = (self.y, self.out.items.len(), self.line.len());
+                if last.is_some_and(|l| l != now) {
+                    self.margin += gap;
+                }
+                last = Some(now);
+            }
             if self.doc.tag(c) == "li" && self.doc.tag(n) == "ol" {
                 self.node(c, Some(num));
                 num += 1;
@@ -407,6 +655,7 @@ impl<'a> L<'a> {
     }
 
     fn node(&mut self, n: u32, number: Option<i32>) {
+        let item = std::mem::take(&mut self.item);
         let s = self.st(n);
         if s.display == Display::None {
             return;
@@ -481,10 +730,13 @@ impl<'a> L<'a> {
             self.push_link(String::new(), n);
         }
         match s.display {
-            Display::Inline | Display::InlineBlock | Display::None => {
+            Display::Inline | Display::InlineBlock | Display::None if !item => {
+                let (left, right) = self.sides(s);
+                self.lead += left;
                 for &c in &self.doc.nodes[n as usize].children {
                     self.node(c, None);
                 }
+                self.lead += right;
             }
             Display::Table if self.table(n) => {}
             _ => {
@@ -505,8 +757,19 @@ impl<'a> L<'a> {
                     "li" => (2.0, 2.0, 0.0),
                     _ => (0.0, 0.0, 0.0),
                 };
-                self.block_margin(mt as i32);
+                let bx = if self.reader { None } else { s.bx.as_deref() };
+                let vert = |v: Option<Dim>, def: f32| v.map_or(def as i32, |d| self.vlen(d, s));
+                let mt = vert(bx.and_then(|b| b.margin[0]), mt);
+                let mb = vert(bx.and_then(|b| b.margin[2]), mb);
+                let pt = bx.and_then(|b| b.padding[0]).map(|d| self.vlen(d, s));
+                let pb = bx.and_then(|b| b.padding[2]).map(|d| self.vlen(d, s));
+                self.block_margin(mt);
                 let indent = (indent as i32).min(self.lwidth / 6);
+                let list = matches!(tag, "ul" | "ol" | "menu" | "dir");
+                let mut h = self.hbox(s, self.lwidth, [if list { 0 } else { indent }, 0], [if list { indent } else { 0 }, 0], item);
+                if list && !s.list_none {
+                    h.pl = h.pl.max(indent);
+                }
                 if s.display == Display::ListItem && !s.list_none {
                     let parent = self.doc.nodes[n as usize].parent;
                     let ordered = parent != NONE && self.doc.tag(parent) == "ol";
@@ -523,22 +786,48 @@ impl<'a> L<'a> {
                     self.flush(false);
                     self.y += self.margin;
                     self.margin = 0;
-                    self.out.items.push(Item::Rect { x: self.lx - 2, y: self.y, w: self.lwidth + 4, h: 0, color: c });
+                    // Tanpa padding dari CSS, latar dilebarkan sedikit supaya teks tidak menempel.
+                    let halo = if h.pl == 0 && h.pr == 0 { 2 } else { 0 };
+                    self.out.items.push(Item::Rect { x: self.lx + h.x - halo, y: self.y, w: h.w + 2 * halo, h: 0, color: c });
                     (self.out.items.len() - 1, self.y)
                 });
-                let (x0, w) = (self.lx + indent, self.lwidth - indent);
-                if bg_idx.is_some() {
-                    self.y += 2;
+                let (x0, w) = (self.lx + h.x + h.pl, h.w - h.pl - h.pr);
+                let top = pt.unwrap_or(if bg_idx.is_some() { 2 } else { 0 });
+                if top > 0 {
+                    self.flush(false);
+                    self.y += self.margin;
+                    self.margin = 0;
+                    self.y += top;
                 }
-                self.block_children(n, x0, w);
+                let flex = match bx.filter(|b| b.flex && !b.column) {
+                    Some(b) => {
+                        let saved = (self.lx, self.lwidth, self.align);
+                        (self.lx, self.lwidth, self.align) = (x0, w.max(20), s.align);
+                        let ok = self.flex_row(n, b, s);
+                        (self.lx, self.lwidth, self.align) = saved;
+                        ok
+                    }
+                    None => false,
+                };
+                if !flex {
+                    let gap = bx.filter(|b| b.flex).and_then(|b| b.row_gap).map_or(0, |d| self.vlen(d, s));
+                    self.block_children_gap(n, x0, w, gap);
+                }
+                let bottom = pb.unwrap_or(if bg_idx.is_some() { 2 } else { 0 });
+                if bottom > 0 {
+                    self.flush(false);
+                    self.y += self.margin;
+                    self.margin = 0;
+                    self.y += bottom;
+                }
                 if let Some((i, y0)) = bg_idx {
-                    self.y += 2;
                     if let Some(Item::Rect { h, .. }) = self.out.items.get_mut(i) {
                         *h = self.y - y0;
                     }
                 }
+                self.last_bg = bg_idx.map(|b| b.0);
                 self.marker = None;
-                self.block_margin(mb as i32);
+                self.block_margin(mb);
             }
         }
         self.link = old_link;
@@ -778,15 +1067,21 @@ impl<'a> L<'a> {
                             return (w.min(120), w);
                         }
                     }
-                    return (20, 20);
+                    // Gambar yang belum atau tidak tampil digambar sebagai teks alt.
+                    let alt = self.doc.img_of(n).map(|i| self.doc.images[i as usize].alt.trim()).filter(|a| !a.is_empty());
+                    let Some(alt) = alt else { return (20, 20) };
+                    let (_, _, _, size, face) = self.metrics(s);
+                    let w = self.f.width(alt, size, face).min(200) + 2 * self.f.char_w('[', size, face);
+                    return (w, w);
                 }
                 if matches!(tag.as_str(), "input" | "select" | "button" | "textarea") {
                     return (60, 140);
                 }
-                let block = !matches!(s.display, Display::Inline | Display::InlineBlock);
                 let (mut mn, mut pf, mut run) = (0, 0, 0);
-                for &c in &self.doc.nodes[n as usize].children.clone() {
+                let (mut sum, mut count) = (0, 0);
+                for &c in &self.doc.nodes[n as usize].children {
                     let cb = !matches!(self.st(c).display, Display::Inline | Display::InlineBlock) || self.doc.tag(c) == "br";
+                    // Tiap anak diukur sekali saja; mengukur ulang membuat flex bersarang berlipat eksponensial.
                     let (a, b) = self.measure(c, depth + 1);
                     mn = mn.max(a);
                     if cb {
@@ -795,11 +1090,73 @@ impl<'a> L<'a> {
                     } else {
                         run += b;
                     }
+                    if b > 0 {
+                        sum += b;
+                        count += 1;
+                    }
                 }
                 pf = pf.max(run);
-                let _ = block;
-                (mn, pf)
+                if let Some(x) = s.bx.as_deref().filter(|x| x.flex && !x.column && !self.reader) {
+                    let gap = x.col_gap.and_then(|d| self.len(d, s, 0)).unwrap_or(0).min(48);
+                    pf = pf.max(sum + gap * (count - 1).max(0));
+                }
+                let (l, r) = self.sides(s);
+                (mn + l + r, pf + l + r)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::{build, BuildOpts};
+
+    fn susun(html: &str, width: i32) -> Layout {
+        let u = url::Url::parse("https://contoh.id/").unwrap();
+        let d = build(html, &u, &BuildOpts { width, css: true, font_size: 16 }, |_| None);
+        let mut f = Fonts::new().unwrap();
+        layout(&d, &d.controls, &[], &mut f, width, 1.0, false)
+    }
+
+    /// (x, y) teks yang persis sama dengan `t`.
+    fn letak(l: &Layout, t: &str) -> (i32, i32) {
+        l.items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { x, y, text, .. } if text == t => Some((*x, *y)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("teks {t} tidak ada"))
+    }
+
+    #[test]
+    fn baris_flex() {
+        let l = susun("<style>.r{display:flex;gap:10px}.r div{flex:1}</style><body style='margin:0'><div class=r><div>satu</div><div>dua</div><div>tiga</div></div>", 620);
+        let (a, b, c) = (letak(&l, "satu"), letak(&l, "dua"), letak(&l, "tiga"));
+        assert_eq!((a.1, b.1), (b.1, c.1));
+        assert_eq!((a.0, b.0, c.0), (0, 210, 420));
+    }
+
+    /// Bentuk `flex: 0 0 auto` (dipakai Bootstrap) tidak boleh dianggap basis 0.
+    #[test]
+    fn flex_basis_auto() {
+        let l = susun("<style>.r{display:flex;flex-wrap:wrap}.c{flex:0 0 auto;width:100%}</style><body style='margin:0'><div class=r><div class=c>atas</div><div class=c>bawah</div></div>", 600);
+        assert_eq!(letak(&l, "atas").0, letak(&l, "bawah").0);
+        assert!(letak(&l, "bawah").1 > letak(&l, "atas").1);
+    }
+
+    #[test]
+    fn flex_sempit_bertumpuk() {
+        let l = susun("<div style='display:flex'><div>supercalifragilistik</div><div>pneumonoultramikroskopik</div></div>", 260);
+        assert!(letak(&l, "pneumonoultramikroskopik").1 > letak(&l, "supercalifragilistik").1);
+    }
+
+    #[test]
+    fn margin_dan_padding() {
+        let l = susun("<body style='max-width:300px;margin:0 auto;padding:0'><p style='margin:0;padding-left:20px'>isi</p><a style='margin-right:30px'>satu</a><a>dua</a>", 500);
+        assert_eq!(letak(&l, "isi").0, 120);
+        assert_eq!(letak(&l, "satu").0, 100);
+        assert!(letak(&l, "dua").0 > 100 + 30 + 20);
     }
 }

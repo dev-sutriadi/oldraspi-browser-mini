@@ -17,6 +17,37 @@ pub enum Val {
     Mono(bool),
     ListNone(bool),
     Hidden,
+    /// Sisi: 0 atas, 1 kanan, 2 bawah, 3 kiri.
+    Margin(u8, Dim),
+    Padding(u8, Dim),
+    Width(Dim),
+    MaxWidth(Dim),
+    Flex(bool),
+    FlexColumn(bool),
+    FlexWrap(bool),
+    RowGap(Dim),
+    ColGap(Dim),
+    Grow(f32),
+    Basis(Dim),
+    Justify(Justify),
+}
+
+/// Ukuran kotak; persen dihitung terhadap lebar wadah.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Dim {
+    Auto,
+    Len(Len),
+    Pct(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Justify {
+    #[default]
+    Start,
+    Center,
+    End,
+    Between,
+    Around,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -608,8 +639,16 @@ pub fn parse_decls(body: &str) -> Vec<(Val, bool)> {
             v = v.trim().to_string();
         }
         let v = v.as_str();
+        if let Some(vals) = parse_box(&k, v) {
+            out.extend(vals.into_iter().map(|x| (x, imp)));
+            continue;
+        }
         let val = match k.as_str() {
-            "display" => Some(Val::Display(match v {
+            "display" => {
+                if matches!(v, "none" | "inline" | "contents" | "inline-block" | "inline-flex" | "inline-grid" | "list-item" | "table" | "table-row" | "table-cell" | "block" | "flex" | "grid" | "flow-root") {
+                    out.push((Val::Flex(v == "flex" || v == "inline-flex"), imp));
+                }
+                Some(Val::Display(match v {
                 "none" => Display::None,
                 "inline" | "contents" => Display::Inline,
                 "inline-block" | "inline-flex" | "inline-grid" => Display::InlineBlock,
@@ -619,7 +658,8 @@ pub fn parse_decls(body: &str) -> Vec<(Val, bool)> {
                 "table-cell" => Display::Cell,
                 "block" | "flex" | "grid" | "flow-root" => Display::Block,
                 _ => continue,
-            })),
+                }))
+            }
             "visibility" if v == "hidden" || v == "collapse" => Some(Val::Hidden),
             // Teknik "khusus pembaca layar" (sr-only, visually-hidden): tidak tampil di layar.
             "opacity" if v == "0" || v == "0.0" => Some(Val::Hidden),
@@ -666,6 +706,93 @@ pub fn parse_decls(body: &str) -> Vec<(Val, bool)> {
         }
     }
     out
+}
+
+fn parse_dim(v: &str) -> Option<Dim> {
+    if v == "auto" {
+        return Some(Dim::Auto);
+    }
+    if v == "0" {
+        return Some(Dim::Len(Len::Px(0.0)));
+    }
+    if let Some(n) = v.strip_suffix('%') {
+        return n.parse().ok().map(Dim::Pct);
+    }
+    parse_size(v).map(Dim::Len)
+}
+
+/// Properti kotak dan flex. None = bukan properti kotak (diurai di tempat lain).
+/// `display` juga dibaca di sini untuk menandai wadah flex.
+fn parse_box(k: &str, v: &str) -> Option<Vec<Val>> {
+    let side = |s: &str| ["top", "right", "bottom", "left"].iter().position(|x| *x == s).map(|i| i as u8);
+    // Nilai negatif sangat besar adalah teknik menyembunyikan teks; biarkan ditangani pemanggil.
+    if v.starts_with('-') && k.starts_with("margin") {
+        return None;
+    }
+    let four = |mk: fn(u8, Dim) -> Val| -> Vec<Val> {
+        let d: Option<Vec<Dim>> = v.split_ascii_whitespace().map(|t| if t.starts_with('-') { Some(Dim::Len(Len::Px(0.0))) } else { parse_dim(t) }).collect();
+        match d.as_deref() {
+            Some(&[a]) => vec![mk(0, a), mk(1, a), mk(2, a), mk(3, a)],
+            Some(&[a, b]) => vec![mk(0, a), mk(1, b), mk(2, a), mk(3, b)],
+            Some(&[a, b, c]) => vec![mk(0, a), mk(1, b), mk(2, c), mk(3, b)],
+            Some(&[a, b, c, d]) => vec![mk(0, a), mk(1, b), mk(2, c), mk(3, d)],
+            _ => Vec::new(),
+        }
+    };
+    let one = |f: fn(Dim) -> Val| -> Vec<Val> { parse_dim(v).map(f).into_iter().collect() };
+    Some(match k {
+        "margin" => four(Val::Margin),
+        "padding" => four(Val::Padding),
+        "width" => one(Val::Width),
+        "max-width" if v == "none" => vec![Val::MaxWidth(Dim::Auto)],
+        "max-width" => one(Val::MaxWidth),
+        "gap" | "grid-gap" => {
+            let mut it = v.split_ascii_whitespace();
+            let Some(r) = it.next().and_then(parse_dim) else { return Some(Vec::new()) };
+            vec![Val::RowGap(r), Val::ColGap(it.next().and_then(parse_dim).unwrap_or(r))]
+        }
+        "row-gap" => one(Val::RowGap),
+        "column-gap" => one(Val::ColGap),
+        "flex-direction" => vec![Val::FlexColumn(v.starts_with("column"))],
+        "flex-wrap" => vec![Val::FlexWrap(v.starts_with("wrap"))],
+        "flex-flow" => vec![Val::FlexColumn(v.contains("column")), Val::FlexWrap(v.contains("wrap") && !v.contains("nowrap"))],
+        "flex-grow" => v.parse().ok().map(Val::Grow).into_iter().collect(),
+        "flex-basis" => one(Val::Basis),
+        "flex" => {
+            let t: Vec<&str> = v.split_ascii_whitespace().collect();
+            match t.as_slice() {
+                ["none"] => vec![Val::Grow(0.0), Val::Basis(Dim::Auto)],
+                ["auto"] => vec![Val::Grow(1.0), Val::Basis(Dim::Auto)],
+                [g, rest @ ..] if g.parse::<f32>().is_ok() => {
+                    // `flex: 1` berarti basis 0; angka kedua adalah flex-shrink.
+                    let basis = match rest {
+                        [b] if b.parse::<f32>().is_err() => parse_dim(b),
+                        [_, b] => parse_dim(b),
+                        _ => None,
+                    };
+                    let basis = if rest.len() == 2 || rest.iter().any(|b| b.parse::<f32>().is_err()) { Some(basis.unwrap_or(Dim::Auto)) } else { basis };
+                    vec![Val::Grow(g.parse().unwrap_or(0.0)), Val::Basis(basis.unwrap_or(Dim::Len(Len::Px(0.0))))]
+                }
+                _ => Vec::new(),
+            }
+        }
+        "justify-content" => vec![Val::Justify(match v {
+            "center" => Justify::Center,
+            "flex-end" | "end" | "right" => Justify::End,
+            "space-between" => Justify::Between,
+            "space-around" | "space-evenly" => Justify::Around,
+            _ => Justify::Start,
+        })],
+        _ => {
+            if let Some(s) = k.strip_prefix("margin-").and_then(side) {
+                parse_dim(v).map(|d| Val::Margin(s, d)).into_iter().collect()
+            } else if let Some(s) = k.strip_prefix("padding-").and_then(side) {
+                parse_dim(v).map(|d| Val::Padding(s, d)).into_iter().collect()
+            } else {
+                return None;
+            }
+        }
+    })
 }
 
 fn parse_size(v: &str) -> Option<Len> {
@@ -820,7 +947,7 @@ mod tests {
         );
         let mut out = vec![];
         s.matching(&t, 3, &mut out);
-        assert_eq!(out, vec![Val::Display(Display::None), Val::Bold(true)]);
+        assert_eq!(out, vec![Val::Flex(false), Val::Display(Display::None), Val::Bold(true)]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Mengurai HTML (html5ever) ke pohon ringkas berbasis indeks, lalu menghitung gaya tiap elemen.
 
-use crate::css::{self, Align, Display, Len, Sheet, Val, Ws};
+use crate::css::{self, Align, Display, Len, Sheet, Val, Ws, Dim, Justify};
 use crate::tree::{Data, Tree};
 use std::collections::{HashMap, HashSet};
 use url::Url;
@@ -34,6 +34,25 @@ pub struct Style {
     pub deco: u8,
     pub ws: Ws,
     pub list_none: bool,
+    /// Margin, padding, lebar, dan flex; tidak diwariskan. None = bawaan.
+    pub bx: Option<Box<BoxStyle>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BoxStyle {
+    /// Atas, kanan, bawah, kiri.
+    pub margin: [Option<Dim>; 4],
+    pub padding: [Option<Dim>; 4],
+    pub width: Option<Dim>,
+    pub max_width: Option<Dim>,
+    pub flex: bool,
+    pub column: bool,
+    pub wrap: bool,
+    pub row_gap: Option<Dim>,
+    pub col_gap: Option<Dim>,
+    pub grow: f32,
+    pub basis: Option<Dim>,
+    pub justify: Justify,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -724,6 +743,10 @@ fn lum(c: u32) -> i32 {
     (r * 299 + g * 587 + b * 114) / 1000
 }
 
+fn bx(s: &mut Style) -> &mut BoxStyle {
+    s.bx.get_or_insert_with(Default::default)
+}
+
 fn compute_styles(doc: &mut Doc, sheet: &Sheet, opts: &BuildOpts) {
     let scale = opts.font_size as f32 / 16.0;
     let root_size = 16.0 * scale;
@@ -740,6 +763,7 @@ fn compute_styles(doc: &mut Doc, sheet: &Sheet, opts: &BuildOpts) {
         deco: 0,
         ws: Ws::Normal,
         list_none: false,
+        bx: None,
     };
     let mut vals: Vec<Val> = Vec::new();
     doc.styles = Vec::with_capacity(doc.nodes.len());
@@ -751,11 +775,13 @@ fn compute_styles(doc: &mut Doc, sheet: &Sheet, opts: &BuildOpts) {
             // Node teks mewarisi gaya induk.
             let mut s = ps;
             s.bg = None;
+            s.bx = None;
             doc.styles.push(s);
             continue;
         }
         let mut s = ps.clone();
         s.bg = None;
+        s.bx = None;
         s.display = if ps.display == Display::None { Display::None } else { ua_display(&tag) };
         if ps.display == Display::None {
             doc.styles.push(s);
@@ -850,6 +876,22 @@ fn compute_styles(doc: &mut Doc, sheet: &Sheet, opts: &BuildOpts) {
                 Val::Ws(w) => s.ws = *w,
                 Val::Mono(m) => s.mono = *m,
                 Val::ListNone(l) => s.list_none = *l,
+                Val::Margin(i, d) => bx(&mut s).margin[*i as usize] = Some(*d),
+                Val::Padding(i, d) => bx(&mut s).padding[*i as usize] = Some(*d),
+                Val::Width(d) => bx(&mut s).width = Some(*d),
+                Val::MaxWidth(d) => bx(&mut s).max_width = Some(*d),
+                Val::Flex(f) => {
+                    if *f || s.bx.is_some() {
+                        bx(&mut s).flex = *f;
+                    }
+                }
+                Val::FlexColumn(c) => bx(&mut s).column = *c,
+                Val::FlexWrap(w) => bx(&mut s).wrap = *w,
+                Val::RowGap(d) => bx(&mut s).row_gap = Some(*d),
+                Val::ColGap(d) => bx(&mut s).col_gap = Some(*d),
+                Val::Grow(g) => bx(&mut s).grow = g.clamp(0.0, 1000.0),
+                Val::Basis(d) => bx(&mut s).basis = Some(*d),
+                Val::Justify(j) => bx(&mut s).justify = *j,
             }
         }
         // <details> tertutup: hanya <summary> yang tampil.
