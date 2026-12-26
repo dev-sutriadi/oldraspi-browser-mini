@@ -1,0 +1,17 @@
+[package]
+name = "ruztpi-html"
+version = "0.1.0"
+edition = "2021"
+description = "Mesin HTML ringan Ruztpi: parser, CSS dasar, tata letak, dan gambar CPU. Tanpa jaringan, X11, dan JavaScript"
+license = "MIT"
+repository = "https://github.com/dev-sutriadi/oldraspi-browser-mini"
+
+[dependencies]
+ab_glyph = { version = "0.2.33", default-features = false, features = ["std"] }
+gif = "0.14.2"
+html5ever = "0.40.1"
+image-webp = "0.2.5"
+jpeg-decoder = "0.3.2"
+markup5ever_rcdom = "0.40.1"
+png = "0.18.1"
+url = "2.5.9"

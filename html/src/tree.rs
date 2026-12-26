@@ -41,7 +41,7 @@ impl Tree {
         let dom = parse_document(RcDom::default(), opts(scripting)).one(html);
         let mut t = Tree::default();
         t.add(Data::Root);
-        t.import(&dom.document, 0, 0);
+        t.import(&dom.document, 0);
         t
     }
 
@@ -57,31 +57,32 @@ impl Tree {
         id
     }
 
-    /// Salin anak-anak `h` ke bawah `parent`.
-    fn import(&mut self, h: &Handle, parent: u32, depth: u32) {
-        for c in h.children.borrow().iter() {
-            let id = match &c.data {
+    /// Salin anak-anak `h` ke bawah `parent`. Memakai tumpukan sendiri, karena kedalaman HTML ditentukan halaman.
+    fn import(&mut self, h: &Handle, parent: u32) {
+        let mut todo: Vec<(Handle, u32, u32)> = Vec::new();
+        let push = |todo: &mut Vec<_>, h: &Handle, parent: u32, depth: u32| todo.extend(h.children.borrow().iter().rev().map(|c| (c.clone(), parent, depth)));
+        push(&mut todo, h, parent, 0);
+        while let Some((c, parent, depth)) = todo.pop() {
+            match &c.data {
                 NodeData::Text { contents } => {
                     self.add_to(parent, Data::Text(contents.borrow().to_string()));
-                    continue;
                 }
                 NodeData::Comment { contents } => {
                     self.add_to(parent, Data::Comment(contents.to_string()));
-                    continue;
                 }
                 NodeData::Element { name, attrs, template_contents, .. } => {
                     let attrs = attrs.borrow().iter().map(|a| (a.name.local.to_string(), a.value.to_string())).collect();
                     let id = self.add_to(parent, Data::Elem { tag: name.local.to_string(), attrs, html: name.ns == ns!(html) });
-                    if let Some(tc) = template_contents.borrow().as_ref() {
+                    // Pohon yang terlalu dalam diratakan.
+                    let deep = depth >= MAX_DEPTH;
+                    push(&mut todo, &c, if deep { parent } else { id }, (depth + 1).min(MAX_DEPTH));
+                    if let (Some(tc), false) = (template_contents.borrow().as_ref(), deep) {
                         let frag = self.add_to(id, Data::Root);
-                        self.import(tc, frag, depth + 1);
+                        push(&mut todo, tc, frag, depth + 1);
                     }
-                    id
                 }
-                _ => continue,
-            };
-            // Pohon yang terlalu dalam diratakan.
-            self.import(c, if depth < MAX_DEPTH { id } else { parent }, (depth + 1).min(MAX_DEPTH));
+                _ => {}
+            }
         }
     }
 
@@ -93,7 +94,7 @@ impl Tree {
         // Hasilnya dibungkus satu elemen <html>.
         let root = dom.document.children.borrow().first().cloned();
         if let Some(r) = root {
-            self.import(&r, frag, 0);
+            self.import(&r, frag);
         }
         frag
     }

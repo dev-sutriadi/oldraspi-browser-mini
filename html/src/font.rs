@@ -63,9 +63,7 @@ pub struct Fonts {
 impl Fonts {
     pub fn new() -> Result<Fonts, String> {
         let mut dirs: Vec<String> = Vec::new();
-        if let Ok(d) = std::env::var("RBROWSE_FONT_DIR") {
-            dirs.push(d);
-        }
+        dirs.extend(["RUZTPI_FONT_DIR", "RBROWSE_FONT_DIR"].iter().filter_map(|v| std::env::var(v).ok()));
         dirs.extend(DIRS.iter().map(|s| s.to_string()));
         let dir = dirs.into_iter().find(|d| std::path::Path::new(d).join(FILES[0]).exists());
         let mut f = Fonts { faces: Default::default(), dir, cache: HashMap::new() };

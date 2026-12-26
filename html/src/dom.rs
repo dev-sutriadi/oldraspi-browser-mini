@@ -534,7 +534,7 @@ impl<'a> Builder<'a> {
         let h = num(d.attr(id, "height"));
         let alt = d.attr(id, "alt").unwrap_or("").to_string();
         if let Some(url) = self.resolve(&src) {
-            if matches!(url.scheme(), "http" | "https" | "data") || url.scheme() == "file" && self.doc.base.scheme() == "file" {
+            if matches!(url.scheme(), "http" | "https" | "data" | "cid") || url.scheme() == "file" && self.doc.base.scheme() == "file" {
                 self.doc.images.push(ImgRef { url, w, h, alt });
                 let i = self.doc.images.len() as u32 - 1;
                 self.doc.node_img.push((id, i));

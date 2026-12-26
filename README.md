@@ -218,6 +218,12 @@ pemeriksaan kemampuan CPU saat jalan, jadi tidak tersentuh di ARMv6.
 Dillo sedikit lebih kecil; rbrowse menampilkan CSS situs (warna, menu tersembunyi) yang diabaikan Dillo 3.0.5.
 Kecepatan di emulator tidak mewakili Pi asli; pengukuran di Pi asli belum dilakukan.
 
+## Mesin HTML sebagai pustaka
+
+Mesin tampilan rbrowse ada di folder [`html/`](html) sebagai pustaka `ruztpi-html` yang bisa dipakai aplikasi lain.
+Fungsinya menampilkan HTML dengan gaya yang tertanam di dalamnya (`<style>` dan atribut `style`). Lihat
+[html/README.md](html/README.md).
+
 ## Keterbatasan
 
 - JavaScript hanya untuk hal dasar (lihat di atas); situs aplikasi butuh mode render lewat Worker
@@ -236,7 +242,7 @@ Kecepatan di emulator tidak mewakili Pi asli; pengukuran di Pi asli belum dilaku
 rustup target add arm-unknown-linux-musleabihf
 sudo apt install gcc-arm-linux-gnueabihf     # Debian/Ubuntu x86_64
 sh armv6/build-armv6-musl.sh                 # hasil: target/arm-unknown-linux-musleabihf/release/rbrowse
-cargo test                                   # uji unit: CSS, parser, kue, teks
+cargo test --workspace                                   # uji unit: CSS, parser, kue, teks
 cd worker && npm test                        # uji anti-SSRF Worker
 cd worker && npx wrangler dev --var ACCESS_KEY:coba   # Worker lokal di http://localhost:8787
 ```

@@ -1,19 +1,16 @@
 [package]
 name = "rbrowse"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Peramban ringan untuk Raspberry Pi 1 (X11, render CPU, JavaScript ringan opsional), dengan proxy Cloudflare Worker opsional"
 license = "MIT"
 build = "build.rs"
 
+[workspace]
+members = ["html"]
+
 [dependencies]
-ab_glyph = { version = "0.2.33", default-features = false, features = ["std"] }
-gif = "0.14.2"
-html5ever = "0.40.1"
-image-webp = "0.2.5"
-jpeg-decoder = "0.3.2"
-markup5ever_rcdom = "0.40.1"
-png = "0.18.1"
+ruztpi-html = { path = "html" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 ring = "0.17"
 ureq = { version = "~3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
