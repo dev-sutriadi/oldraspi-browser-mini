@@ -1,6 +1,7 @@
 //! Jaringan: ambil halaman langsung (rustls) atau lewat proxy Cloudflare Worker, kue (cookie), unduhan,
 //! dan dekode gambar. Semua berjalan di utas pekerja agar antarmuka tidak macet.
 
+use crate::cert;
 use crate::config::Config;
 use crate::dom::{self, BuildOpts, Doc};
 use crate::js;
@@ -54,6 +55,8 @@ pub enum Payload {
     Page(Box<PageData>),
     Image(u32, Result<Image, String>),
     Failed(String),
+    /// Sertifikat situs tidak lolos pemeriksaan; pengguna boleh menyetujuinya.
+    BadCert(Box<cert::Issue>),
     Js(js::Out),
     /// (lokasi berkas, buka di penampil gambar)
     Saved(Result<String, String>, bool),
@@ -127,29 +130,13 @@ impl Net {
 fn agent() -> &'static ureq::Agent {
     static A: OnceLock<ureq::Agent> = OnceLock::new();
     A.get_or_init(|| {
-        #[allow(deprecated)]
-        let crypto = Arc::new(rustls::crypto::ring::default_provider());
-        let mut tls = ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::Rustls).unversioned_rustls_crypto_provider(crypto);
-        // SSL_CERT_FILE (mis. /etc/ssl/certs/ca-certificates.crt) menggantikan daftar CA bawaan bila diset.
-        if let Some(pem) = std::env::var_os("SSL_CERT_FILE").and_then(|p| std::fs::read(p).ok()) {
-            let certs: Vec<ureq::tls::Certificate<'static>> = ureq::tls::parse_pem(&pem)
-                .filter_map(|i| match i {
-                    Ok(ureq::tls::PemItem::Certificate(c)) => Some(c),
-                    _ => None,
-                })
-                .collect();
-            if !certs.is_empty() {
-                tls = tls.root_certs(ureq::tls::RootCerts::Specific(Arc::new(certs)));
-            }
-        }
-        ureq::Agent::config_builder()
-            .tls_config(tls.build())
+        let cfg = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_connect(Some(Duration::from_secs(20)))
             .timeout_global(Some(Duration::from_secs(120)))
-            .build()
-            .new_agent()
+            .build();
+        ureq::Agent::with_parts(cfg, cert::connector(), ureq::unversioned::resolver::DefaultResolver::default())
     })
 }
 
@@ -290,7 +277,11 @@ fn fetch(req: &Req, url: &Url, post: Option<&(Vec<u8>, String)>, image: bool, re
             Some((body, ct)) => r.header("Content-Type", ct.as_str()).send(&body[..]),
             None => r.call(),
         }
-        .map_err(|e| format!("Server proxy tidak bisa dihubungi ({base}): {e}"))?;
+        .map_err(|e| {
+            // Sertifikat yang ditolak di sini milik server proxy, bukan situsnya: jangan tawarkan pengecualian.
+            cert::take();
+            format!("Server proxy tidak bisa dihubungi ({base}): {e}")
+        })?;
         let h = res.headers();
         let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         let perr = get("x-proxy-error");
@@ -402,7 +393,16 @@ fn net_err(u: &Url, e: ureq::Error) -> String {
     match e {
         ureq::Error::HostNotFound => format!("Nama server {host} tidak ditemukan (periksa alamat atau koneksi internet)"),
         ureq::Error::Timeout(_) => format!("Waktu habis saat menghubungi {host}"),
-        ureq::Error::Io(e) => format!("Gagal terhubung ke {host}: {e}"),
+        ureq::Error::Io(e) => {
+            let s = e.to_string();
+            if s.contains("invalid peer certificate") {
+                format!("Sertifikat {host} tidak bisa dipakai: jenis atau kuncinya tidak didukung, atau tidak lolos pemeriksaan ({s})")
+            } else if s.contains("HandshakeFailure") || s.contains("ProtocolVersion") || s.contains("peer is incompatible") {
+                format!("{host} hanya mendukung enkripsi lama yang tidak aman, sedangkan rbrowse butuh TLS 1.2 atau 1.3 ({s})")
+            } else {
+                format!("Gagal terhubung ke {host}: {s}")
+            }
+        }
         ureq::Error::Tls(e) => format!("Galat TLS dengan {host}: {e}"),
         ureq::Error::Rustls(e) => format!("Galat TLS dengan {host}: {e}"),
         e => format!("Gagal mengambil {host}: {e}"),
@@ -421,7 +421,7 @@ pub struct JsReply {
 const JS_BODY_LIMIT: u64 = 2 << 20;
 
 /// Alamat jaringan lokal: halaman internet tidak boleh menyuruh rbrowse menghubunginya.
-fn is_local(u: &Url) -> bool {
+pub fn is_local(u: &Url) -> bool {
     match u.host() {
         Some(url::Host::Ipv4(a)) => a.is_private() || a.is_loopback() || a.is_link_local() || a.is_unspecified(),
         Some(url::Host::Ipv6(a)) => a.is_loopback() || a.is_unspecified() || (a.segments()[0] & 0xfe00) == 0xfc00 || (a.segments()[0] & 0xffc0) == 0xfe80,
@@ -564,10 +564,16 @@ pub fn js_fetch(cfg: &Config, page: &Url, spec: &str, body: Option<&str>) -> Res
 
 fn handle(req: &Req) -> Payload {
     match &req.kind {
-        ReqKind::Page { post, render, force_direct } => match load_page(req, post.as_ref(), *render, *force_direct) {
-            Ok(p) => Payload::Page(Box::new(p)),
-            Err(e) => Payload::Failed(e),
-        },
+        ReqKind::Page { post, render, force_direct } => {
+            cert::take();
+            match load_page(req, post.as_ref(), *render, *force_direct) {
+                Ok(p) => Payload::Page(Box::new(p)),
+                Err(e) => match cert::take() {
+                    Some(i) => Payload::BadCert(Box::new(i)),
+                    None => Payload::Failed(e),
+                },
+            }
+        }
         ReqKind::Image { idx, max_w, attr_w, attr_h } => {
             let r = load_image(req, *max_w, *attr_w, *attr_h);
             Payload::Image(*idx, r)

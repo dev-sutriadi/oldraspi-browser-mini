@@ -1,6 +1,7 @@
 //! rbrowse: peramban ringan untuk Raspberry Pi 1. X11 murni (x11rb), render CPU, JavaScript ringan opsional.
 //! Bisa memakai Cloudflare Worker sebagai proxy perampingan (alamat diisi di Pengaturan; kosong = mode langsung).
 
+mod cert;
 mod chrome;
 mod config;
 mod css;
@@ -75,6 +76,8 @@ struct Page {
     find_hit: Option<usize>,
     /// JavaScript ringan, bila jalan di halaman ini.
     js: Option<js::Session>,
+    /// Sertifikat yang ditolak, di halaman peringatan. Hanya halaman itu yang bisa menyetujuinya.
+    cert: Option<cert::Issue>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -441,7 +444,25 @@ impl App {
             self.navigate_ex(&u, None, true, false, true);
             return;
         }
+        if path == "percaya" || path == "kembali" {
+            // Hanya dari halaman peringatan sertifikat; tautan yang sama di halaman web tidak berarti apa-apa.
+            let t = &self.tabs[self.cur];
+            let Some((issue, u)) = t.page.as_ref().and_then(|p| Some((p.cert.clone()?, p.url.to_string()))) else { return };
+            if path == "percaya" {
+                cert::accept(&issue);
+                self.navigate_ex(&u, None, false, false, true);
+            } else if t.hpos > 0 {
+                self.go_hist(-1);
+            } else {
+                self.navigate("about:start", None, false, false);
+            }
+            return;
+        }
         if path == "settings" {
+            if let Some(site) = url::form_urlencoded::parse(query.as_bytes()).find(|p| p.0 == "cabut").map(|p| p.1.into_owned()) {
+                cert::revoke(&site);
+                msg = Some(format!("Pengecualian sertifikat untuk {site} dihapus."));
+            }
             if let Some((body, _)) = &post {
                 let c = pages::apply_settings(&self.cfg, body);
                 msg = Some(match c.save() {
@@ -533,6 +554,7 @@ impl App {
             info,
             find_hit: None,
             js: None,
+            cert: None,
         });
         let tid = t.id;
         let gen = t.gen.load(Ordering::Relaxed);
@@ -626,6 +648,21 @@ impl App {
                 let doc = self.build_local(&html, &u);
                 self.tabs[ti].push_on_load = false;
                 self.install_page(doc, u, Via::Direct, 0, None);
+                self.cur = saved;
+            }
+            Payload::BadCert(issue) => {
+                let t = &mut self.tabs[ti];
+                let url = t.loading.take().unwrap_or_default();
+                t.pending = 0;
+                t.push_on_load = false;
+                let u = Url::parse(&url).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
+                let saved = self.cur;
+                self.cur = ti;
+                let doc = self.build_local(&pages::bad_cert(&issue, &u), &u);
+                self.install_page(doc, u, Via::Direct, 0, None);
+                if let Some(p) = self.tabs[ti].page.as_mut() {
+                    p.cert = Some(*issue);
+                }
                 self.cur = saved;
             }
             Payload::Image(i, res) => {
