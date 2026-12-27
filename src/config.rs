@@ -11,6 +11,8 @@ pub struct Config {
     pub key: String,
     /// Pakai Browser Rendering (JavaScript dijalankan di Cloudflare) untuk semua halaman.
     pub render: bool,
+    /// RBML Lite untuk halaman web. Mengalahkan render dan pilihan JS per situs.
+    pub mini: bool,
     /// Jalankan JavaScript ringan di semua situs (bawaan mati; bisa dibalik per situs).
     pub js: bool,
     pub images: bool,
@@ -35,6 +37,7 @@ impl Default for Config {
             proxy: String::new(),
             key: String::new(),
             render: false,
+            mini: false,
             js: false,
             images: true,
             css: true,
@@ -71,6 +74,7 @@ impl Config {
             match k.trim() {
                 "proxy" => c.proxy = v,
                 "key" => c.key = v,
+                "mini" => c.mini = yes(&v),
                 "render" => c.render = yes(&v),
                 "js" => c.js = yes(&v),
                 "images" => c.images = yes(&v),
@@ -93,8 +97,8 @@ impl Config {
         std::fs::create_dir_all(&d)?;
         let b = |v: bool| if v { "1" } else { "0" };
         let s = format!(
-            "# Pengaturan rbrowse. proxy kosong = mode langsung (tanpa server).\nproxy={}\nkey={}\nrender={}\njs={}\nimages={}\ncss={}\ncache={}\nlazy_images={}\nmax_images={}\nfont_size={}\nhome={}\nsearch={}\nuser_agent={}\n",
-            self.proxy, self.key, b(self.render), b(self.js), b(self.images), b(self.css), b(self.cache), b(self.lazy_images), self.max_images, self.font_size, self.home, self.search, self.user_agent
+            "# Pengaturan rbrowse. proxy kosong = mode langsung (tanpa server).\nproxy={}\nkey={}\nrender={}\nmini={}\njs={}\nimages={}\ncss={}\ncache={}\nlazy_images={}\nmax_images={}\nfont_size={}\nhome={}\nsearch={}\nuser_agent={}\n",
+            self.proxy, self.key, b(self.render), b(self.mini), b(self.js), b(self.images), b(self.css), b(self.cache), b(self.lazy_images), self.max_images, self.font_size, self.home, self.search, self.user_agent
         );
         let p = d.join("config");
         let tmp = d.join("config.tmp");
@@ -106,6 +110,10 @@ impl Config {
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
         std::fs::rename(tmp, p)
+    }
+
+    pub fn mini_active(&self) -> bool {
+        self.mini && !self.proxy.trim().trim_end_matches('/').is_empty()
     }
 
     /// Apakah JavaScript ringan jalan untuk alamat ini: pilihan per situs, kalau tidak ada ikut pengaturan umum.

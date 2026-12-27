@@ -76,6 +76,11 @@ fn mode_box(cfg: &Config) -> String {
             Untuk situs seperti itu, pasang Cloudflare Worker gratis dari repositori rbrowse lalu isi alamatnya di
             <a href=\"about:settings\">Pengaturan</a> (Ctrl+,).</div>"
             .into(),
+        Some(p) if cfg.mini_active() => format!(
+            "<div class=ok><b>Mini · RBML Lite</b> lewat {}. Tanpa Browser Run, JavaScript atau CSS situs.
+            Klik kanan untuk memuat gambar. Matikan Mini di Pengaturan untuk memakai Ctrl+J.</div>",
+            e(&p)
+        ),
         Some(p) => format!(
             "<div class=ok><b>Server proxy: {}</b> ({}).<br>Halaman diambil dan dirampingkan oleh Worker.
             Tekan Ctrl+J untuk memuat ulang halaman lewat Browser Rendering (JavaScript dijalankan di Cloudflare,
@@ -115,6 +120,9 @@ fn settings(cfg: &Config, msg: Option<&str>) -> String {
 <h3>Server proxy (Cloudflare Worker)</h3>
 <p>Alamat server<br><input name=proxy size=48 value=\"{}\" placeholder=\"kosong = mode langsung, mis. https://rbrowse.nama.workers.dev\"></p>
 <p>Kunci akses (ACCESS_KEY yang Anda set di Worker)<br><input type=password name=key size=48 value=\"{}\"></p>
+<p><input type=checkbox name=mini value=1{}> Mode Mini (RBML Lite) untuk Cloudflare Free</p>
+<p class=kecil>Perlu Worker terbaru. Mini mengutamakan teks dan tautan. Gambar dimuat dengan klik kanan.
+CSS situs, JavaScript dan Browser Rendering (termasuk Ctrl+J) tidak berjalan selama Mini aktif.</p>
 <p><input type=checkbox name=render value=1{}> Selalu pakai Browser Rendering (JavaScript dijalankan di Cloudflare; lambat, jatah gratis 10 menit per hari)</p>
 <p class=kecil>Bila alamat server dikosongkan, Ruztpi Browser tetap bekerja sebagai peramban langsung.</p>
 <h3>JavaScript ringan</h3>
@@ -135,6 +143,7 @@ fn settings(cfg: &Config, msg: Option<&str>) -> String {
 <p class=kecil>Disimpan di {}/config</p>",
         e(&cfg.proxy),
         e(&cfg.key),
+        ck(cfg.mini),
         ck(cfg.render),
         ck(cfg.js),
         ck(cfg.images),
@@ -163,6 +172,7 @@ fn settings(cfg: &Config, msg: Option<&str>) -> String {
 /// Terapkan isi formulir pengaturan (application/x-www-form-urlencoded).
 pub fn apply_settings(cfg: &Config, body: &[u8]) -> Config {
     let mut c = cfg.clone();
+    c.mini = false;
     c.render = false;
     c.js = false;
     c.images = false;
@@ -174,6 +184,7 @@ pub fn apply_settings(cfg: &Config, body: &[u8]) -> Config {
         match &*k {
             "proxy" => c.proxy = v,
             "key" => c.key = v,
+            "mini" => c.mini = true,
             "render" => c.render = true,
             "js" => c.js = true,
             "images" => c.images = true,
@@ -187,6 +198,9 @@ pub fn apply_settings(cfg: &Config, body: &[u8]) -> Config {
             "user_agent" => c.user_agent = if v.is_empty() { config::DEFAULT_UA.into() } else { v },
             _ => {}
         }
+    }
+    if c.mini_active() {
+        c.render = false;
     }
     c
 }
@@ -280,6 +294,9 @@ fn help() -> String {
 <tr><td>Ctrl+Q</td><td>Keluar</td></tr>
 </table>
 <h3>Mode langsung dan mode proxy</h3>
+<p><b>Mini (RBML Lite)</b> memakai Worker tanpa Browser Run. Isi alamat dan kunci di Pengaturan,
+centang Mode Mini, simpan lalu buka halaman. Klik kanan untuk memuat gambar.
+Matikan Mini sebelum memakai JavaScript atau Ctrl+J.</p>
 <p>Tanpa alamat server proxy, Ruztpi Browser mengambil halaman sendiri (HTTPS lewat rustls) dan menampilkannya.
 Dengan alamat server, setiap halaman diambil oleh Cloudflare Worker milik Anda, dibuang skrip dan
 elemen beratnya, gambar diperkecil bila bisa, lalu dikirim ke Pi. Ctrl+J memakai Browser Rendering Cloudflare
@@ -291,4 +308,18 @@ dan Gmail tetap tidak jalan. Skrip yang terlalu berat dihentikan. Situs yang Jav
 tidak lewat server proxy.</p>
 <p>Bila server proxy tidak bisa dihubungi, halaman galat menyediakan tautan untuk membuka situs secara langsung.</p>"
         .into()
+}
+
+#[cfg(test)]
+mod mini_tests {
+    use super::*;
+
+    #[test]
+    fn settings_mini() {
+        let c = apply_settings(&Config::default(), b"proxy=contoh.workers.dev&mini=1&render=1&js=1&images=1");
+        assert!(c.mini_active() && !c.render && c.js && c.images);
+        assert!(settings(&c, None).contains("name=mini value=1 checked"));
+        assert!(!apply_settings(&c, b"proxy=&mini=1").mini_active());
+        assert!(!apply_settings(&c, b"proxy=contoh.workers.dev").mini);
+    }
 }

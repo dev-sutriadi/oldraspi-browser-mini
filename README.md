@@ -40,7 +40,43 @@ Fitur:
 - Kue (cookie) di memori, salin/tempel alamat lewat papan klip X11
 - Layar 16 bpp (bawaan Pi 1), 24, dan 32 bpp; hanya baris layar yang berubah yang dikirim ke server X
 
-## Mode langsung dan mode proxy
+## Mode Mini (rbrowse 0.9.0)
+
+Mini ditujukan untuk artikel, dokumentasi dan pencarian di Pi 1. **Hanya perlu Worker dan
+`ACCESS_KEY`**. Tidak perlu Browser Run, token API, Images atau VPS. Pengaturan lama tetap
+berlaku sampai Mini dicentang.
+
+1. [Pasang Worker](#memasang-proxy-di-cloudflare-gratis) atau ganti isi Worker lama dengan
+   [skrip lengkap](worker/src/index.js) dan pilih *Deploy*. Pertahankan kunci yang lama.
+   Buka alamat Worker dan periksa tulisan **Mini RBML Lite v1 tersedia**.
+2. Di rbrowse tekan Ctrl+koma, isi alamat dan kunci server, centang **Mode Mini (RBML Lite)**,
+   lalu simpan. Buka halaman baru atau tekan F5 pada tab lama. Periksa tulisan **Mini**
+   di bilah status. Tanpa alamat server, browser tetap menggunakan mode langsung.
+3. Untuk melihat gambar, aktifkan **Muat gambar** di Pengaturan. Klik kanan kotak gambar
+   lalu pilih **Muat gambar ini** atau **Muat semua gambar**. Bila Images tidak dikonfigurasi,
+   gambar yang diminta bisa berukuran asli.
+4. Bila situs membutuhkan JavaScript, matikan Mini dan muat ulang. Saat Mini aktif, pilihan
+   JavaScript situs diabaikan, Ctrl+J diblokir dan pengaturan render otomatis dinonaktifkan.
+   Bila Worker lama menolak Mini, perbarui Worker. Permintaan tidak diulang otomatis.
+
+**RBML Lite v1** memakai subset HTML berbasis teks agar bisa memakai parser dan tata letak
+Rust yang ada. `GET` dan `POST /mini?url=...&w=...` memakai header `X-Key` dan respons
+`X-RBML-Lite: 1`. Worker menyaring HTML sambil mengalirkan hasilnya. Judul, tautan, tabel,
+formulir dasar dan alamat gambar dipertahankan. CSS, skrip, media tertanam dan atribut
+presentasi dibuang. Pi menyusun ulang teks sesuai lebar jendela. Situs dinamis dapat kosong.
+Teks biasa dan unduhan diteruskan sesuai tipe aslinya. Jalur /fetch, /view dan /img tetap tersedia.
+
+Batas Mini untuk HTML dengan panjang diketahui di Worker adalah 2.500.000 byte sebelum
+penyaringan. Pi membaca maksimal 1 MiB dokumen hasilnya sebelum menyusun halaman.
+Halaman rumit masih bisa melampaui waktu CPU Workers Free. Gunakan mode langsung bila perlu.
+Alamat, isi formulir dan kue situs melewati Worker. Gunakan koneksi langsung untuk data sensitif.
+
+**Uji cepat** dengan satu halaman artikel dan formulir pencarian. Pastikan Ctrl+J tidak memuat
+ulang halaman saat Mini aktif, gambar hanya muncul sesudah diminta dan tautan relatif terbuka.
+Uji integrasi lokal dengan Node.js 22.19+ dari folder worker memakai `npm ci && npm test`.
+Miniflare menjalankan workerd dan situs tiruan secara lokal tanpa memakai kuota Cloudflare.
+
+## Mode langsung dan mode proxy (Mini mati)
 
 Di **Pengaturan** (menu Alat atau Ctrl+,) ada isian **Alamat server** dan **Kunci akses**. Bawaannya **kosong**.
 
@@ -94,7 +130,7 @@ tetap tidak bisa dibuka lewat HTTPS.
 ```sh
 # Alpine:          apk add font-dejavu ca-certificates
 # Raspberry Pi OS: sudo apt install fonts-dejavu-core fonts-dejavu-extra
-V=nightly   # atau tag rilis, mis. v0.1.0
+V=v0.9.0   # versi pertama dengan Mini
 B=https://github.com/dev-sutriadi/oldraspi-browser-mini/releases/download/$V
 curl -LO $B/rbrowse-armv6-musl -O $B/SHA256SUMS -O $B/rbrowse.desktop
 sha256sum -c SHA256SUMS --ignore-missing
@@ -258,8 +294,7 @@ cd worker && npm test                        # uji anti-SSRF Worker
 cd worker && npx wrangler dev --var ACCESS_KEY:coba   # Worker lokal di http://localhost:8787
 ```
 
-Rilis dibuat oleh GitHub Actions: setiap push ke `main` memperbarui rilis `nightly`; push tag `v*`
-(mis. `git tag v0.1.0 && git push origin v0.1.0`) membuat rilis bernomor. Actions tidak menyimpan artefak.
+Rilis dibuat oleh GitHub Actions: push ke cabang utama repositori menerbitkan versi baru sesuai Cargo.toml setelah uji ARMv6 berhasil. Cabang `main` memperbarui rilis `nightly`. Actions tidak menyimpan artefak.
 
 Lisensi MIT.
 

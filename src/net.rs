@@ -24,6 +24,7 @@ pub enum Via {
     Direct,
     Proxy,
     ProxyRender,
+    Mini,
 }
 
 pub enum ReqKind {
@@ -290,9 +291,11 @@ fn fetch(req: &Req, url: &Url, post: Option<&(Vec<u8>, String)>, image: bool, re
         "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5"
     };
     if let (Some(base), false) = (cfg.proxy_base(), force_direct) {
-        let ep = if image { "img" } else { "fetch" };
+        // Unduhan dan gambar tetap memakai jalur lama, hanya dokumen yang dikonversi.
+        let mini = cfg.mini_active() && !image && matches!(&req.kind, ReqKind::Page { .. });
+        let ep = if image { "img" } else if mini { "mini" } else { "fetch" };
         let mut purl = format!("{base}/{ep}?url={}&w={}", enc(url.as_str()), req.width.max(100));
-        if render {
+        if render && !mini {
             purl.push_str("&render=1");
         }
         if !cfg.css {
@@ -315,6 +318,9 @@ fn fetch(req: &Req, url: &Url, post: Option<&(Vec<u8>, String)>, image: bool, re
         let h = res.headers();
         let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         let perr = get("x-proxy-error");
+        if mini && (perr == "404" || (perr.is_empty() && get("x-rbml-lite") != "1")) {
+            return Err("Mini memerlukan Worker RBML Lite v1. Perbarui skrip Worker atau matikan Mini di Pengaturan.".into());
+        }
         if !perr.is_empty() || res.status().as_u16() == 401 {
             let mut res = res;
             let msg = res.body_mut().with_config().limit(4096).read_to_string().unwrap_or_default();
@@ -333,7 +339,7 @@ fn fetch(req: &Req, url: &Url, post: Option<&(Vec<u8>, String)>, image: bool, re
         let status = get("x-upstream-status").parse().unwrap_or(res.status().as_u16());
         let ctype = get("content-type");
         let disposition = get("content-disposition");
-        let via = if render { Via::ProxyRender } else { Via::Proxy };
+        let via = if mini { Via::Mini } else if render { Via::ProxyRender } else { Via::Proxy };
         let keep = if h.contains_key("x-set-cookie") { None } else { cache::lifetime(&get("cache-control")) };
         return Ok(Fetched { url: final_url, status, ctype, disposition, body: res.into_body(), via, keep });
     }
@@ -621,15 +627,16 @@ pub fn html_escape(s: &str) -> String {
 
 fn load_page(req: &Req, post: Option<&(Vec<u8>, String)>, render: bool, force_direct: bool) -> Result<PageData, String> {
     let url = &req.url;
-    let render = render && req.cfg.proxy_base().is_some() && !force_direct;
+    let mini = req.cfg.mini_active() && !force_direct;
+    let render = !mini && render && req.cfg.proxy_base().is_some() && !force_direct;
     // Worker membuang skrip, jadi situs dengan JavaScript ringan diambil langsung.
-    let run_js = !render && req.cfg.js_on(url);
+    let run_js = !mini && !render && req.cfg.js_on(url);
     let force_direct = force_direct || run_js;
     let mut f = fetch(req, url, post, false, render, force_direct)?;
     let ct = f.ctype.to_ascii_lowercase();
     let mime = ct.split(';').next().unwrap_or("").trim().to_string();
     let attach = f.disposition.to_ascii_lowercase().starts_with("attachment");
-    let opts = BuildOpts { width: req.width, css: req.cfg.css, font_size: req.cfg.font_size };
+    let opts = BuildOpts { width: req.width, css: !mini && req.cfg.css, font_size: req.cfg.font_size };
     let is_html = mime.is_empty() || mime.contains("html") || mime == "application/xml";
     let is_text = mime.starts_with("text/") || mime == "application/json" || mime.ends_with("+json") || mime == "application/javascript";
     if !attach && mime.starts_with("image/") && !mime.contains("svg") {
@@ -647,15 +654,18 @@ fn load_page(req: &Req, post: Option<&(Vec<u8>, String)>, render: bool, force_di
         let doc = dom::build(&html, &f.url, &opts, |_| None);
         return Ok(PageData { doc, url: f.url, via: f.via, status: f.status, js: None });
     }
-    let bytes = f.body.with_config().limit(HTML_LIMIT).read_to_vec().map_err(|e| format!("Gagal membaca halaman: {e}"))?;
+    // RBML Lite v1 memakai subset HTML agar tidak perlu salinan DOM kedua.
+    let limit = if mini { 1 << 20 } else { HTML_LIMIT };
+    let bytes = f.body.with_config().limit(limit).read_to_vec().map_err(|e| format!("Gagal membaca halaman: {e}"))?;
     let text = decode_text(&bytes, &ct);
     drop(bytes);
     let html = if is_html { text } else { format!("<pre>{}</pre>", html_escape(&text)) };
     let via = f.via;
     let final_url = f.url.clone();
-    let run_js = is_html && !render && req.cfg.js_on(&final_url);
+    let run_js = !mini && is_html && !render && req.cfg.js_on(&final_url);
     let mut css = HashMap::new();
     let doc = dom::build(&html, &final_url, &opts, |u| {
+        if mini { return None; }
         let (ctype, v) = fetch_sub(req, u, false, force_direct, 600_000).ok()?;
         let text = decode_text(&v, &ctype);
         if run_js {
@@ -771,6 +781,36 @@ fn load_image(req: &Req, max_w: u32, aw: Option<u32>, ah: Option<u32>) -> Result
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mini_routing_and_dom() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(&sock).lines().map(Result::unwrap);
+            let first = lines.next().unwrap();
+            assert!(first.starts_with("GET /mini?url=") && !first.contains("render="));
+            assert!(lines.take_while(|s| !s.is_empty()).any(|s| s.eq_ignore_ascii_case("X-Key: uji")));
+            let html = "<title>Uji</title><link rel=stylesheet href='/x.css'><script>abc()</script><img src='p.jpg'><form action='cari'><input name=q></form>";
+            write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-RBML-Lite: 1\r\nX-Final-Url: https://example.org/a/b\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", html.len(), html).unwrap();
+        });
+        let cfg = Config { proxy, key: "uji".into(), mini: true, render: true, js: true, ..Config::default() };
+        let req = Req {
+            tab: 1, gen: 1, cur_gen: Arc::new(AtomicU64::new(1)), width: 640,
+            url: Url::parse("https://example.org/").unwrap(), cfg: Arc::new(cfg),
+            kind: ReqKind::Page { post: None, render: true, force_direct: false },
+        };
+        let page = load_page(&req, None, true, false).unwrap();
+        server.join().unwrap();
+        assert_eq!(page.via, Via::Mini);
+        assert!(page.js.is_none());
+        assert_eq!(page.doc.title, "Uji");
+        assert_eq!(page.doc.images[0].url.as_str(), "https://example.org/a/p.jpg");
+        assert_eq!(page.doc.forms[0].action.as_str(), "https://example.org/a/cari");
+    }
+
     use super::*;
 
     #[test]

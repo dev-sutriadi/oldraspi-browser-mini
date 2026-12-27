@@ -312,6 +312,10 @@ impl App {
     }
 
     fn toggle_lazy_images(&mut self) {
+        if self.cfg.mini_active() {
+            self.notice = Some("Mini selalu menunda gambar. Klik kanan pada kotak gambar.".into());
+            return;
+        }
         let mut c = (*self.cfg).clone();
         c.lazy_images = !c.lazy_images;
         let on = c.lazy_images;
@@ -601,7 +605,8 @@ impl App {
                 };
                 // Gambar data: dan berkas lokal tidak memakai jaringan; halaman yang isinya gambar itu sendiri
                 // memang sengaja dibuka.
-                let wanted = !cfg.lazy_images || matches!(r.url.scheme(), "data" | "file") || r.url == url;
+                let wanted = (!cfg.lazy_images && via != Via::Mini)
+                    || matches!(r.url.scheme(), "data" | "file") || r.url == url;
                 ImgSlot { info: ImgInfo { size, show }, data: None, wanted }
             })
             .collect();
@@ -614,6 +619,7 @@ impl App {
         let mut info = None;
         if doc.js_needed && boot.is_none() {
             info = Some(match (cfg.proxy_base().is_some(), via) {
+                (_, Via::Mini) => ("Mini tidak menjalankan JavaScript. Matikan Mini di Pengaturan untuk halaman ini.".into(), InfoAction::None),
                 _ if via != Via::ProxyRender && !cfg.js_on(&url) => {
                     ("Halaman ini sepertinya butuh JavaScript. Klik di sini untuk menyalakan JavaScript ringan di situs ini.".into(), InfoAction::EnableJs)
                 }
@@ -980,10 +986,14 @@ impl App {
     }
 
     fn js_on(&self) -> bool {
-        self.tabs[self.cur].page.as_ref().is_some_and(|p| self.cfg.js_on(&p.url))
+        self.tabs[self.cur].page.as_ref().is_some_and(|p| p.via != Via::Mini && self.cfg.js_on(&p.url))
     }
 
     fn toggle_js(&mut self) {
+        if self.cfg.mini_active() {
+            self.notice = Some("Matikan Mini di Pengaturan untuk memakai JavaScript.".into());
+            return;
+        }
         let Some(url) = self.tabs[self.cur].page.as_ref().map(|p| p.url.clone()) else { return };
         if !matches!(url.scheme(), "http" | "https" | "file") {
             self.notice = Some("Buka sebuah situs dulu, lalu nyalakan JavaScript untuk situs itu.".into());
@@ -1083,6 +1093,10 @@ impl App {
     }
 
     fn render_reload(&mut self) {
+        if self.cfg.mini_active() {
+            self.notice = Some("Mini tidak memakai Browser Run. Matikan Mini di Pengaturan dahulu.".into());
+            return;
+        }
         if self.cfg.proxy_base().is_none() {
             self.navigate("about:settings", None, true, false);
             if let Some(p) = self.tab().page.as_mut() {
@@ -1557,6 +1571,7 @@ impl App {
         let t = &self.tabs[self.cur];
         fb.rect(0, sy, w, STATUS_H, chrome::FACE);
         let mode = match (self.cfg.proxy_base().is_some(), t.page.as_ref().map(|p| p.via)) {
+            (_, Some(Via::Mini)) => "Mini",
             (_, Some(Via::ProxyRender)) => "Proxy+JS",
             _ if t.page.as_ref().is_some_and(|p| p.js.is_some()) => "Langsung+JS",
             (true, Some(Via::Direct)) if t.page.as_ref().is_some_and(|p| matches!(p.url.scheme(), "http" | "https")) => "Langsung*",
@@ -1686,7 +1701,7 @@ impl App {
                 Entry::new("Perkecil", "Ctrl+-", Cmd::ZoomOut),
                 Entry::new("Ukuran normal", "Ctrl+0", Cmd::ZoomReset),
                 Entry::sep(),
-                Entry::new(if self.cfg.lazy_images { "Muat gambar langsung" } else { "Muat gambar bila diminta" }, "", Cmd::ToggleLazyImages),
+                Entry::new(if self.cfg.lazy_images && !self.cfg.mini_active() { "Muat gambar langsung" } else { "Muat gambar bila diminta" }, "", Cmd::ToggleLazyImages).enabled(!self.cfg.mini_active()),
                 Entry::sep(),
                 Entry::new("Panel Favorit", "Ctrl+I", Cmd::FavPanel),
                 Entry::new("Panel Riwayat", "Ctrl+H", Cmd::HistPanel),
@@ -1708,8 +1723,8 @@ impl App {
                 v
             }
             4 => vec![
-                Entry::new(if self.js_on() { "Matikan JavaScript di situs ini" } else { "Nyalakan JavaScript di situs ini" }, "Ctrl+Shift+J", Cmd::ToggleJs).enabled(has_page),
-                Entry::new("Muat ulang lewat Browser Rendering", "Ctrl+J", Cmd::Render),
+                Entry::new(if self.js_on() { "Matikan JavaScript di situs ini" } else { "Nyalakan JavaScript di situs ini" }, "Ctrl+Shift+J", Cmd::ToggleJs).enabled(has_page && !self.cfg.mini_active()),
+                Entry::new("Muat ulang lewat Browser Rendering", "Ctrl+J", Cmd::Render).enabled(!self.cfg.mini_active()),
                 Entry::new("Buka langsung tanpa proxy", "", Cmd::Direct).enabled(self.cfg.proxy_base().is_some()),
                 Entry::new("Riwayat lengkap", "", Cmd::ShowHistory),
                 Entry::sep(),
