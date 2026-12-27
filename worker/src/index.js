@@ -2,6 +2,7 @@
 // membuang JavaScript dan elemen berat, memperbaiki gambar lazy-load, dan (opsional) memperkecil gambar
 // atau menjalankan JavaScript lewat Browser Run.
 //
+// /mini mengirim RBML Lite v1 tanpa Browser Run, cukup ACCESS_KEY.
 // Keamanan:
 // - Setiap permintaan wajib membawa kunci akses (header X-Key atau ?key=) yang sama dengan secret ACCESS_KEY.
 //   Tanpa ACCESS_KEY, Worker menolak semua permintaan (tidak pernah menjadi proxy terbuka).
@@ -17,7 +18,7 @@ export default {
   async fetch(request, env) {
     const u = new URL(request.url);
     if (u.pathname === "/" || u.pathname === "/favicon.ico") {
-      return new Response("rbrowse-proxy aktif. Pakai dari rbrowse dengan kunci akses.\n", {
+      return new Response("rbrowse-proxy aktif. Mini RBML Lite v1 tersedia. Pakai dari rbrowse dengan kunci akses.\n", {
         headers: { "content-type": "text/plain; charset=utf-8" },
       });
     }
@@ -30,6 +31,7 @@ export default {
     }
     try {
       switch (u.pathname) {
+        case "/mini":
         case "/fetch":
           return await handleFetch(request, env, u, false);
         case "/view":
@@ -299,6 +301,55 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 }
 
+// RBML Lite v1: profil HTML untuk parser bawaan rbrowse. Satu lintasan,
+// tanpa DOM di Worker, tanpa CSS eksternal, Browser Run atau layanan Images.
+const MINI_DROP = new Set(("script style link template canvas object embed applet portal dialog iframe frame " +
+  "svg math video audio source track map area param noembed").split(" "));
+const MINI_KEEP = new Set(("html head title base body main article section aside header footer nav div p br hr " +
+  "h1 h2 h3 h4 h5 h6 a b i em strong u s small sup sub mark pre code kbd samp blockquote q " +
+  "ul ol li dl dt dd table caption thead tbody tfoot tr th td details summary figure figcaption " +
+  "img form fieldset legend label input button textarea select option optgroup").split(" "));
+const MINI_ATTR = new Set(("id href name action method type value checked selected disabled readonly " +
+  "multiple placeholder size maxlength rows cols for colspan rowspan start open alt charset").split(" "));
+
+function miniRewriter(width) {
+  return new HTMLRewriter()
+    .onDocument({ comments(c) { c.remove(); } })
+    .on("*", {
+      element(e) {
+        const tag = e.tagName;
+        if (MINI_DROP.has(tag) || (tag === "meta" && !e.hasAttribute("charset"))) {
+          e.remove();
+          return;
+        }
+        // Pertahankan input tersembunyi (mis. token formulir).
+        if (tag !== "input" && (e.hasAttribute("hidden") ||
+            /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)/i.test(e.getAttribute("style") || ""))) {
+          e.remove();
+          return;
+        }
+        if (tag === "img") {
+          const ss = e.getAttribute("srcset") || e.getAttribute("data-srcset");
+          const src = (ss && pickSrcset(ss, Math.min(width, 480))) ||
+            e.getAttribute("data-src") || e.getAttribute("data-lazy-src") ||
+            e.getAttribute("data-original") || e.getAttribute("src") || "";
+          if (!src.trim() || /^\s*data:/i.test(src)) {
+            e.replace(e.getAttribute("alt") || "");
+            return;
+          }
+          e.setAttribute("src", src);
+        } else if (tag !== "meta" && !MINI_KEEP.has(tag) && !e.hasAttribute("id")) {
+          e.removeAndKeepContent();
+          return;
+        }
+        // Salin nama sebelum mengubah daftar atribut.
+        for (const [name] of Array.from(e.attributes)) {
+          if (!MINI_ATTR.has(name) && !(tag === "img" && name === "src")) e.removeAttribute(name);
+        }
+      },
+    });
+}
+
 // ---------- Jalur ----------
 
 async function handleFetch(request, env, u, view) {
@@ -315,7 +366,8 @@ async function handleFetch(request, env, u, view) {
   const [target, err] = checkTarget(raw, env);
   if (!target) return perr(403, err);
   const width = Math.min(Math.max(parseInt(u.searchParams.get("w")) || 640, 100), 2000);
-  const wantRender = u.searchParams.get("render") === "1";
+  const mini = u.pathname === "/mini";
+  const wantRender = !mini && u.searchParams.get("render") === "1";
   const keepCss = u.searchParams.get("css") !== "0";
   const ua = request.headers.get("user-agent") || DEFAULT_UA;
   const cookies = [];
@@ -357,6 +409,17 @@ async function handleFetch(request, env, u, view) {
   if (cd) out.set("content-disposition", cd);
   const isHtml = /html/i.test(ct) || ct === "";
   const big = parseInt(res.headers.get("content-length") || "0") > 2_500_000;
+  if (mini) {
+    out.set("x-rbml-lite", "1");
+    if ((isHtml || /^application\/xml\b/i.test(ct)) && !/^attachment/i.test(cd || "")) {
+      if (big) return perr(413, "Halaman terlalu besar untuk Mini. Matikan Mini untuk membukanya.");
+      // HTMLRewriter memerlukan tipe HTML. Pertahankan charset asal.
+      out.set("content-type", "text/html" + (ct.includes(";") ? ct.slice(ct.indexOf(";")) : ""));
+      return miniRewriter(width).transform(new Response(res.body, { headers: out }));
+    }
+    // Teks biasa, gambar dan unduhan tetap memakai tipe dan isi aslinya.
+    return new Response(res.body, { headers: out });
+  }
   const passthrough = new Response(res.body, { status: view ? res.status : 200, headers: out });
   if (!isHtml || big) return passthrough;
   return rewriter({
